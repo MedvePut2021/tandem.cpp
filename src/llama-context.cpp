@@ -869,7 +869,8 @@ llama_context::llama_context(
         // default 4 ranges on CUDA; LLAMA_MOE_CHUNKS=<n> also on ROCm (not yet validated there), 0 or 1 = whole tensors
         const char * chunks_env = getenv("LLAMA_MOE_CHUNKS");
         const int    n_chunks   = chunks_env ? atoi(chunks_env) : 4;
-        if (n_chunks > 1 && cparams.op_offload) {
+        // Ranges need a copy callback per visit to remap the selected expert ids.
+        if (n_chunks > 1 && cparams.op_offload && !cparams.pipeline_parallel) {
             // before the compute buffers are reserved: the ranges shrink the weight copies of the large-batch graphs
             moe_chunks = std::make_unique<llama_moe_chunks>(model, backend_ptrs, std::min(n_chunks, 64), chunks_env != nullptr);
         }
@@ -881,7 +882,8 @@ llama_context::llama_context(
         // read per context: the fit probe's context comes before the prompt defaults set it (a static kept 1024 there: 1024-token
         // ubatches were never streamed, 16k prompt 3x slower)
         const int64_t stream_min = getenv("LLAMA_MOE_STREAM_MIN") ? std::max(64, atoi(getenv("LLAMA_MOE_STREAM_MIN"))) : 1024;
-        if (cparams.moe_cache_size == SIZE_MAX && moe_chunks && cparams.n_ubatch > stream_min && !model.no_alloc() &&
+        // Streaming indexes tensors in increasing layer order. A loop revisits the same tensors.
+        if (model.arch != LLM_ARCH_INKLING2_LOOP && cparams.moe_cache_size == SIZE_MAX && moe_chunks && cparams.n_ubatch > stream_min && !model.no_alloc() &&
                 (!getenv("LLAMA_MOE_STREAM") || atoi(getenv("LLAMA_MOE_STREAM")) != 0)) {
             std::vector<ggml_backend_dev_t> gpus_s;
             ggml_backend_buffer_type_t buft_s = nullptr;
@@ -5037,9 +5039,8 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
         return false;
     }
 
-    // Later loop passes can select different experts from the same device copy.
-    // TODO: copy only the experts needed by each pass (see #32807 and #32809).
-    if (lctx->model.arch == LLM_ARCH_INKLING2_LOOP) {
+    // Pipeline copies are shared across splits. Later passes may select different experts.
+    if (ggml_backend_sched_get_n_copies(lctx->sched.get()) > 1) {
         return false;
     }
 
