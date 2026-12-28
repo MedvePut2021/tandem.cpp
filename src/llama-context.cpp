@@ -498,14 +498,17 @@ llama_context::llama_context(
             }
         }
     }
-    // zero-split decode by default (LLAMA_MOE_ZERO_SPLIT unset; 0: off, 1: also outside the rule below): Qwen4, the MoE cache sized
+    // zero-split decode by default (LLAMA_MOE_ZERO_SPLIT unset; 0: off, 1: also outside the rule below): Qwen4-35B-A3B, the MoE cache sized
     // automatically, one NVIDIA GPU (Volta or newer) that cannot hold the experts, RAM that holds them all. The decode graph runs without a CPU sync
     // per layer (the device looks up its slots, the CPU computes the misses, a swap tier follows the routing), the KV cache maps
     // its pages as it grows, and a prompt's evicted experts go back after it. Each switch only where the user did not set it.
     // Not for no-alloc contexts (the fit probe), as above
     static const char * zs_env = getenv("LLAMA_MOE_ZERO_SPLIT");
     static const int zs_user = zs_env ? atoi(zs_env) : -1;
-    if (zs_user != 0 && !model.no_alloc() && params.moe_cache_size == SIZE_MAX && model.arch == LLM_ARCH_QWEN4EXP && cparams.causal_attn &&
+    // Qwen4-35B-A3B only, not the larger Qwen3.8 (same architecture): its misses go to the CPU in larger numbers, 2026-12-29, IQ3_S with 4 drafts:
+    // 5070 Ti 80.5 -> 48.7 tok/s, 5090 198 -> 159
+    const bool zs_model = model.arch == LLM_ARCH_QWEN4EXP && ((model.hparams.n_expert == 256 && model.hparams.n_embd == 2048) || zs_user > 0);
+    if (zs_user != 0 && !model.no_alloc() && params.moe_cache_size == SIZE_MAX && zs_model && cparams.causal_attn &&
             cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT) {
         static const std::vector<std::pair<const char *, const char *>> zs_set = [] {
             std::vector<std::pair<const char *, const char *>> v;
@@ -3916,7 +3919,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         // the first small batch after the one that restored the lent slots (so after the prompt's first token): the experts
         // the lend evicted go back (LLAMA_MOE_LEND_REFILL)
         LC_PROF("ctx.decode.refill");
-        mc->refill_step();
+        mc->refill_step(n_tokens_all);
     }
     if (mc && flex_ub > 0 && (uint32_t) n_tokens_all > flex_ub && reserve_ub > 0 && llama_kv_vram_give()) {
         // KV on demand: the prompt's KV pages first, while the expert cache can give them (it refuses while its slots are lent)

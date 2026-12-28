@@ -131,7 +131,7 @@ public:
     size_t vram_take(size_t bytes);   // LLAMA_KV_ONDEMAND: the KV cache unmapped bytes, grow the pools back within them
     size_t vram_give(size_t bytes);   // LLAMA_KV_ONDEMAND: unmap pool tail slots for the KV cache, returns the bytes freed
     void   flex_restore();
-    void   refill_step();      // LLAMA_MOE_LEND_REFILL: the experts the last lend evicted, back after the prompt
+    void   refill_step(int64_t n_tokens);      // LLAMA_MOE_LEND_REFILL: the experts the last lend evicted, back after the prompt
 
     // the device that caches layer il
     ggml_backend_t backend(int32_t il) const;

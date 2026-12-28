@@ -505,7 +505,7 @@ struct moe_cache_lru {
         }
         for (int32_t s = head; s >= 0; s = next[s]) {
             const int32_t k = key_of[s];
-            if (k >= 0 && fr_nres[k / n_expert] > fr_capl[k / n_expert]) {
+            if (k >= 0 && fr_nres[k / n_expert] > fr_capl[k / n_expert] && !(n_resv > 0 && resv[s])) {
                 return s;
             }
         }
@@ -575,6 +575,10 @@ struct moe_cache_lru {
             if (n_live >= 0 && top.second >= n_live) {
                 continue; // given to the KV cache since (KV on demand): unmapped, not an empty slot
             }
+            if (n_resv > 0 && resv[top.second]) {
+                fskip.push_back(top); // a refill's copy is on its way into it
+                continue;
+            }
             if (k < 0) {
                 res = top.second;
                 break;
@@ -635,6 +639,26 @@ struct moe_cache_lru {
         }
         prev[s] = next[s] = -1;
     }
+    // slots a refill is copying an expert into (llama_moe_cache::refill_step): key_of is set, slot_map not until the copy is done. Not a victim: the
+    // copy would land on the new expert, and if the reserved one came back into another slot meanwhile, evicting its key here would unmap it (slot -1 in
+    // a batch: illegal memory access, Qwen3.8 IQ3_S, 30-token follow-ups after a 16k prompt, 2026-12-29)
+    std::vector<uint8_t> resv;
+    int32_t n_resv = 0;
+    void reserve(int32_t s, bool on) {
+        if (resv.empty()) {
+            resv.assign(n_slots, 0);
+        }
+        n_resv += (int32_t) on - (int32_t) resv[s];
+        resv[s] = on;
+    }
+    // the least recently used slot that may be evicted, -1: none
+    int32_t victim() const {
+        int32_t s = head;
+        while (n_resv > 0 && s >= 0 && resv[s]) {
+            s = next[s];
+        }
+        return s;
+    }
     void push_head(int32_t s) {
         prev[s] = -1;
         next[s] = head;
@@ -675,7 +699,7 @@ struct moe_cache_lru {
             }
         }
         count_hot(il);
-        if (uniq.size() > (size_t) n_slots) {
+        if (uniq.size() + n_resv > (size_t) (n_live >= 0 ? n_live : n_slots)) {
             return false;
         }
 
@@ -694,7 +718,7 @@ struct moe_cache_lru {
             if (slots[e] >= 0) {
                 continue;
             }
-            const int32_t s = head;
+            const int32_t s = victim();
             const int32_t vk = key_of[s];
             if (vk >= 0) {
                 slot_map[vk / n_expert][vk % n_expert] = -1;
@@ -910,10 +934,15 @@ struct moe_cache_lru {
             return;
         }
         std::sort(misses.begin(), misses.begin() + n_admit);
-        for (size_t i = 0; i < n_admit; ++i) {
-            const int32_t e = misses[i];
-            const int32_t s = head;
-            const int32_t vk = key_of[s];
+        size_t n_done = 0;
+        for (; n_done < n_admit; ++n_done) {
+            const int32_t e = misses[n_done];
+            const int32_t s = victim();
+            const int32_t vk = s >= 0 ? key_of[s] : -1;
+            if (s < 0 || (vk >= 0 && vk / n_expert == il && seen[vk % n_expert] == seen_gen)) {
+                break; // every slot holds an expert of this batch (a small group: few layers with this expert type): the CPU computes the rest.
+                       // Taking the slot would leave that expert without one (slot -1 in the batch)
+            }
             if (vk >= 0) {
                 slot_map[vk / n_expert][vk % n_expert] = -1;
             }
@@ -922,7 +951,7 @@ struct moe_cache_lru {
             touch(s);
             fills.push_back({ e, s, vk });
         }
-        misses.erase(misses.begin(), misses.begin() + n_admit);
+        misses.erase(misses.begin(), misses.begin() + n_done);
     }
 
     std::vector<int32_t> fkeep;
@@ -4757,9 +4786,9 @@ struct llama_moe_cache::impl {
                 for (int32_t e : cand) {
                     if ((int) fills.size() >= la_budget) break;
                     if (slots[e] >= 0) continue;
-                    const int32_t s = lru.head;
+                    const int32_t s = lru.victim();
                     // the slots of the layer that is running are not evicted
-                    if (lru.key_of[s] >= 0 && lru.key_of[s] / lru.n_expert == la_src) {
+                    if (s < 0 || (lru.key_of[s] >= 0 && lru.key_of[s] / lru.n_expert == la_src)) {
                         n_la_skipped++;
                         break;
                     }
@@ -5254,7 +5283,8 @@ struct llama_moe_cache::impl {
             if ((int) jobs.size() >= db_async) break;
             const int32_t key = il*n_exp + e;
             if (as_pend[l.ig][key] || lru.slot_map[il][e] >= 0) continue;
-            const int32_t s = lru.head;
+            const int32_t s = lru.victim();
+            if (s < 0) break;
             const int32_t vk = lru.key_of[s];
             if (vk >= 0 && vk / n_exp == il) break; // the running layer's slots stay
             if (vk >= 0) {
@@ -7596,6 +7626,7 @@ struct llama_moe_cache::impl {
                 sw_spend[it.ig][it.sl] = 0;
                 as_pend[it.ig][it.k]   = 0;
             }
+            g.lru.reserve(it.sl, false);
             if (g.lru.key_of[it.sl] != it.k) {
                 continue;
             }
@@ -7666,14 +7697,15 @@ struct llama_moe_cache::impl {
         }
     }
 
-    void refill_step() {
+    void refill_step(int64_t n_tokens) {
         if ((!refill_pending && rf_inflight.empty()) || lend_out) {
             return;
         }
         const int64_t t0 = ggml_time_us();
         std::lock_guard<std::mutex> lock(mtx);
         refill_publish();
-        if (!refill_pending) {
+        // a batch past the decode sizes uploads every miss and may need every slot of a small group: the refill goes on with the next small one
+        if (!refill_pending || n_tokens > 8) {
             refill_us += ggml_time_us() - t0;
             return;
         }
@@ -7728,6 +7760,7 @@ struct llama_moe_cache::impl {
                 refill_bytes += nb2;
             }
             g.lru.key_of[sl] = k;   // taken; mapped once the copy is done (refill_publish)
+            g.lru.reserve(sl, true);
             g.lru.touch(sl);
             rf_inflight.push_back({ ig, il, e, sl, k });
             n++;
@@ -10162,7 +10195,7 @@ void   llama_moe_cache::flex_release(size_t want) { pimpl->flex_release(want); }
 size_t llama_moe_cache::vram_give(size_t bytes) { return pimpl->vram_give(bytes); }
 size_t llama_moe_cache::vram_take(size_t bytes) { return pimpl->vram_take(bytes); }
 void   llama_moe_cache::flex_restore()    { pimpl->flex_restore(); }
-void   llama_moe_cache::refill_step()     { pimpl->refill_step(); }
+void   llama_moe_cache::refill_step(int64_t n_tokens) { pimpl->refill_step(n_tokens); }
 
 llama_moe_cache::~llama_moe_cache() = default;
 
