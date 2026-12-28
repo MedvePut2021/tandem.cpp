@@ -9090,9 +9090,16 @@ struct llama_moe_cache::impl {
                 }
             });
             prof_ph = l.pf_job ? 0 : 3;
+            // the outputs lie in other cores' caches: 256-row runs let the hardware prefetch them (16 rows: 15.3 us per decode job,
+            // 256: 5.4, i5-12400F). LLAMA_MOE_CPU_SUM_RB=<rows>
+            static const int64_t rb_s = [] {
+                const char * v = getenv("LLAMA_MOE_CPU_SUM_RB");
+                return std::clamp<int64_t>((v ? atoll(v) : 256)/16*16, 16, 4096);
+            }();
+            const int64_t nb_s = (n_embd + rb_s - 1)/rb_s;
             pool_run([&](int) {
-                for (int64_t it; (it = pool_next.fetch_add(1, std::memory_order_relaxed)) < nb_e; ) {
-                    const int64_t r0 = it*rb, r1 = std::min(r0 + rb, n_embd);
+                for (int64_t it; (it = pool_next.fetch_add(1, std::memory_order_relaxed)) < nb_s; ) {
+                    const int64_t r0 = it*rb_s, r1 = std::min(r0 + rb_s, n_embd);
                     for (const kexpert & ke : kexperts) {
                         for (int32_t p = ke.p0; p < ke.p1; ++p) {
                             float * o = l.out.data() + kpair_tok[p]*n_embd;

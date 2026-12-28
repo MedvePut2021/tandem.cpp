@@ -4230,6 +4230,10 @@ uint32_t llama_context::output_reserve(int32_t n_outputs, uint32_t n_tokens) {
     const size_t new_size  =
         (logits.size + embd.size + embd_nextn.size + embd_layer_inp_float_count + backend_float_count) * sizeof(float) +
         (                                                                         backend_token_count) * sizeof(llama_token);
+    // llama-moe: with an MTP head the buffer also holds embd_nextn (n_batch rows: 1 GiB of pinned memory for Qwen4 with layer-major
+    // prompts), and the first round that verifies one more token than any before grew it, 0.2-0.4 s each: room for 8 outputs at once
+    const size_t alloc_size = !has_embd_nextn || n_outputs_max >= 8 ? new_size : new_size + (size_t) (8 - n_outputs_max)*
+        ((logits.size + embd.size + backend_float_count)*sizeof(float) + backend_token_count*sizeof(llama_token))/n_outputs_max;
 
     // alloc only when more than the current capacity is required
     // TODO: also consider shrinking the buffer
@@ -4260,9 +4264,10 @@ uint32_t llama_context::output_reserve(int32_t n_outputs, uint32_t n_tokens) {
         if (output_dev_host_buft) {
             buft = output_dev_host_buft;
         }
-        buf_output.reset(ggml_backend_buft_alloc_buffer(buft, new_size));
+        LC_PROF("ctx.output_realloc");
+        buf_output.reset(ggml_backend_buft_alloc_buffer(buft, alloc_size));
         if (buf_output == nullptr) {
-            LLAMA_LOG_ERROR("%s: failed to allocate output buffer of size %.2f MiB\n", __func__, new_size / (1024.0 * 1024.0));
+            LLAMA_LOG_ERROR("%s: failed to allocate output buffer of size %.2f MiB\n", __func__, alloc_size / (1024.0 * 1024.0));
             return 0;
         }
         ggml_backend_buffer_clear(buf_output.get(), 0);

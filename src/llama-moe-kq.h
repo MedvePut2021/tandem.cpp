@@ -49,10 +49,10 @@ namespace llama_moe_kq {
 #endif // LLAMA_MOE_IQ_X86
 
 // variant 0: AVX2, 1: AVX-VNNI (the AVX2 one where the CPU has none). nullptr: type not covered, no AVX2/FMA/F16C, or
-// not asked for: LLAMA_MOE_CPU_KQ=1 (opt-in: no gain in decode where RAM is the limit, i5-12400F and i5-14600KF, 2026-12-24)
+// turned off: LLAMA_MOE_CPU_KQ=0 (Qwen4 Q4_K_XL at 8 GB with drafts, 2026-12-25: +4% on an i5-12400F, even on an i5-14600KF)
 inline llama_moe_iq::dot_mt_t select(ggml_type type, int variant = 0) {
 #ifdef LLAMA_MOE_IQ_X86
-    if (const char * e = getenv("LLAMA_MOE_CPU_KQ"); e == nullptr || atoi(e) == 0) {
+    if (const char * e = getenv("LLAMA_MOE_CPU_KQ"); e != nullptr && atoi(e) == 0) {
         return nullptr;
     }
     LLAMA_MOE_CPU_INIT();
