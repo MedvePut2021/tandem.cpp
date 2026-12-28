@@ -1136,3 +1136,139 @@ void llama_prefetch(llama_memory_ranges mr) {
     GGML_UNUSED(mr);
 #endif
 }
+
+//
+// llama_mapped_reader
+//
+
+struct llama_mapped_reader::impl {
+    struct map_t { uintptr_t a, b; uint64_t off; int file; };   // file -1: cannot be opened
+    std::vector<map_t> maps;
+#if defined(_WIN32)
+    std::vector<HANDLE> files;
+#else
+    std::vector<int> files;
+#endif
+};
+
+llama_mapped_reader::llama_mapped_reader() : pimpl(std::make_unique<impl>()) {}
+
+llama_mapped_reader::~llama_mapped_reader() {
+    for (auto f : pimpl->files) {
+#if defined(_WIN32)
+        CloseHandle(f);
+#else
+        close(f);
+#endif
+    }
+}
+
+bool llama_mapped_reader::find(const void * addr, size_t size, int & file, uint64_t & offs) {
+    const uintptr_t p = (uintptr_t) addr;
+    auto lookup = [&]() {
+        for (const auto & m : pimpl->maps) {
+            if (p >= m.a && p + size <= m.b) {
+                file = m.file;
+                offs = m.off + (p - m.a);
+                return true;
+            }
+        }
+        return false;
+    };
+    if (lookup()) {
+        return file >= 0;
+    }
+#if defined(_WIN32)
+    // llama_mmap maps whole files: the view starts at offset 0
+    MEMORY_BASIC_INFORMATION mi;
+    if (VirtualQuery(addr, &mi, sizeof(mi)) == 0 || mi.Type != MEM_MAPPED) {
+        return false;
+    }
+    using get_name_t = DWORD (WINAPI *)(HANDLE, LPVOID, LPWSTR, DWORD);
+    static const auto get_name = (get_name_t) (void *) GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "K32GetMappedFileNameW");
+    wchar_t name[2048];
+    const DWORD n = get_name ? get_name(GetCurrentProcess(), (LPVOID) addr, name, 2047) : 0;
+    if (n == 0) {
+        return false;
+    }
+    const std::wstring path = L"\\\\?\\GLOBALROOT" + std::wstring(name, n);   // \Device\HarddiskVolumeN\...
+    HANDLE h = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, OPEN_EXISTING,
+        FILE_FLAG_NO_BUFFERING | FILE_FLAG_OVERLAPPED, NULL);
+    LARGE_INTEGER sz = {};
+    const bool ok = h != INVALID_HANDLE_VALUE && GetFileSizeEx(h, &sz);
+    if (!ok) {
+        LLAMA_LOG_WARN("%s: cannot open the mapped file for direct reads: %s\n", __func__, llama_format_win_err(GetLastError()).c_str());
+        if (h != INVALID_HANDLE_VALUE) {
+            CloseHandle(h);
+        }
+        return false;
+    }
+    pimpl->files.push_back(h);
+    pimpl->maps.push_back({ (uintptr_t) mi.AllocationBase, (uintptr_t) mi.AllocationBase + (uintptr_t) sz.QuadPart, 0, (int) pimpl->files.size() - 1 });
+#elif defined(__linux__)
+    FILE * f = fopen("/proc/self/maps", "r");
+    if (!f) {
+        return false;
+    }
+    char line[4096 + 256];
+    while (fgets(line, sizeof(line), f)) {
+        unsigned long long a, b, off;
+        int pos = 0;
+        if (sscanf(line, "%llx-%llx %*s %llx %*s %*s %n", &a, &b, &off, &pos) < 3 || p < a || p + size > b || pos == 0 || line[pos] != '/') {
+            continue;
+        }
+        std::string path(line + pos);
+        path.erase(path.find_last_not_of('\n') + 1);
+        const int fd = open(path.c_str(), O_RDONLY | O_DIRECT);
+        if (fd >= 0) {
+            pimpl->files.push_back(fd);
+        }
+        pimpl->maps.push_back({ (uintptr_t) a, (uintptr_t) b, (uint64_t) off, fd >= 0 ? (int) pimpl->files.size() - 1 : -1 });
+        break;
+    }
+    fclose(f);
+#endif
+    return lookup() && file >= 0;
+}
+
+size_t llama_mapped_reader::read(int file, uint64_t offs, size_t size, void * dst) const {
+    size_t got = 0;
+#if defined(_WIN32)
+    thread_local struct event_t {
+        HANDLE h = CreateEventW(NULL, TRUE, FALSE, NULL);
+        ~event_t() { CloseHandle(h); }
+    } ev;
+    while (got < size) {
+        OVERLAPPED ov = {};
+        ov.Offset     = (DWORD) ((offs + got) & 0xffffffffu);
+        ov.OffsetHigh = (DWORD) ((offs + got) >> 32);
+        ov.hEvent     = ev.h;
+        DWORD n = 0;
+        const DWORD want = (DWORD) std::min<size_t>(size - got, 64u << 20);
+        if (!ReadFile(pimpl->files[file], (char *) dst + got, want, NULL, &ov) && GetLastError() != ERROR_IO_PENDING) {
+            break;
+        }
+        if (!GetOverlappedResult(pimpl->files[file], &ov, &n, TRUE) || n == 0) {
+            break;
+        }
+        got += n;
+        if (n % align != 0) {
+            break;   // the end of the file
+        }
+    }
+#elif defined(__linux__)
+    while (got < size) {
+        const ssize_t n = pread(pimpl->files[file], (char *) dst + got, size - got, (off_t) (offs + got));
+        if (n <= 0) {
+            break;
+        }
+        got += (size_t) n;
+        if (n % align != 0) {
+            break;
+        }
+    }
+#else
+    GGML_UNUSED(file); GGML_UNUSED(offs); GGML_UNUSED(size); GGML_UNUSED(dst);
+#endif
+    return got;
+}

@@ -8,6 +8,7 @@
 #include "llama-impl.h"
 #include "llama-memory.h"
 #include "llama-moe-cache.h"
+#include "llama-mmap.h"
 
 #include "ggml-cpp.h"
 #include "ggml-opt.h"
@@ -552,6 +553,8 @@ private:
         }
         size_t n_stream = 0, stream_bytes = 0;
         bool   s_map  = false;      // stream_mapped_ok: the experts come from the file mapping (page cache), through the bounce ring
+        bool   s_file = false;      // stream_file_ok: read from the file behind the mapping, past the page cache, through the ring
+        std::unique_ptr<llama_mapped_reader> s_reader;
         bool   s_read = false;      // stream_reads_ok: each streamed layer's missing experts read from the SSD first
         double s_read_us = 0.0;     // worker time in those reads
         double ovl_t_cb = 0.0, ovl_t_ids = 0.0, ovl_t_copy = 0.0;   // host us: in the callback, reading ids, issuing copies
@@ -657,6 +660,9 @@ private:
     // it (a pooled scheduler that took such a graph would allocate its own prefill-sized buffers, one per pool entry)
     ggml_backend_sched * sched_main = nullptr;
     void graph_pool_main();
+    // out of device memory while allocating a graph: back to the main scheduler, the pool is freed and halved (none if the main one
+    // failed). false: nothing to free
+    bool graph_pool_give_up();
     // swaps a pooled (scheduler, graph) pair for this ubatch in, returns true if its graph can be reused as is
     bool graph_pool_swap(const llama_ubatch & ubatch, const llama_memory_context_i * mctx, llm_graph_type gtype);
 

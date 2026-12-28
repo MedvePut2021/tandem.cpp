@@ -2704,7 +2704,14 @@ ggml_backend_sched_t ggml_backend_sched_new(
     sched->graph_size      = 0;
     sched->prev_graph_size = 0;
 
-    sched->context_buffer_size = ggml_sched_max_splits*GGML_SCHED_MAX_SPLIT_INPUTS*2*sizeof(struct ggml_tensor) + ggml_graph_overhead_custom(graph_size, false);
+    // Windows counts an allocation in full against RAM + page file, used or not: ~650 MB for each of our pooled graphs (6 of them: 4 GB on a 16 GB
+    // PC). The largest graphs seen have under 500 splits. Linux only pays for the pages written
+#ifdef _WIN32
+    const size_t ctx_splits = std::min<size_t>(ggml_sched_max_splits, 4096);
+#else
+    const size_t ctx_splits = ggml_sched_max_splits;
+#endif
+    sched->context_buffer_size = ctx_splits*GGML_SCHED_MAX_SPLIT_INPUTS*2*sizeof(struct ggml_tensor) + ggml_graph_overhead_custom(graph_size, false);
     sched->context_buffer = (char *) malloc(sched->context_buffer_size);
 
     const int initial_splits_capacity = 16;

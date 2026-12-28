@@ -678,7 +678,25 @@ static tandem_plan make_plan(const tandem_args & a) {
         // GTX 1070 lost 10% (2026-12-26). TANDEM_VAR_DRAFT=0: off
         const char * vd = getenv("TANDEM_VAR_DRAFT");
         const bool var_draft = zs_small && !(vd && atoi(vd) == 0) && !a.has({"--spec-draft-n-max"});
-        if (var_draft) {
+        // the same drafting on 8 GB cards with too little RAM for zero-split decode, and there more of the RAM for experts: 4 saved context states of
+        // ~70 MiB instead of 32, so 2.5 GiB of reserve do (least free RAM in long chats 510-610 MB, before 730-810). 5070 Ti held to 8 GB, 16 GB of
+        // RAM: 88.8 -> 101 tok/s, long chats 87 -> 95 (2 runs each, 2026-12-28). Linux only: no such RAM management elsewhere. TANDEM_LOWRAM8=0: off
+#if defined(__linux__)
+        const char * lr = getenv("TANDEM_LOWRAM8");
+        const bool lowram8 = !(lr && atoi(lr) == 0) && qwen4 && !small && !own_mtp && cache_auto && vram >= 6.5 && vram < 8.5 && n_gpu == 1 && gpu_cc >= 700 &&
+            ram < size + 12 && !(vd && atoi(vd) == 0) && !a.has({"--spec-draft-n-max"});
+#else
+        const bool lowram8 = false;
+#endif
+        if (lowram8) {
+            p.flag({"--spec-draft-n-max", "4"}, "up to 4 drafts, fewer when the head is unsure:");
+            p.setenv_if_unset("LLAMA_MTP_CUM", "0.60", "draft on while the chance that all drafts hold is at least 60%");
+            p.setenv_if_unset("LLAMA_MOE_DRAFT_CUT", "0", "(no fixed cut of the draft count)");
+            if (ram < 24 && !a.has({"-ctxcp", "--ctx-checkpoints", "--swa-checkpoints"})) {
+                p.flag({"-ctxcp", "4"}, "4 saved context states of ~70 MiB instead of 32: the RAM is full");
+                p.setenv_if_unset("LLAMA_MOE_ARENA_RESERVE_MIB", "2560", "so more of the RAM can hold experts");
+            }
+        } else if (var_draft) {
             p.flag({"--spec-draft-n-max", "4"}, "up to 4 drafts, fewer when the head is unsure:");
             p.setenv_if_unset("LLAMA_MTP_CUM", "0.60", "draft on while the chance that all drafts hold is at least 60%");
             p.setenv_if_unset("LLAMA_MOE_DRAFT_CUT", "0", "(no fixed cut of the draft count)");
@@ -751,6 +769,12 @@ static tandem_plan make_plan(const tandem_args & a) {
         } else {
             p.note("(no draft)", "an MTP head or EAGLE3 draft (-md file.gguf) usually adds 15-30% decode or more; tandem-run.py downloads them");
         }
+    }
+    const bool no_draft = spec_given ? a.value({"--spec-type"}) == "none" : (kind != DRAFT_MTP || small_skip);
+    if (qwen4 && no_draft && n_gpu == 1 && gpu_cc >= 700) {
+        // without them each request prepares its graphs again, and the free VRAM shrinks: 8 GB, 40 questions: 291 -> 3 MiB, with them 97 (2026-12-27)
+        p.setenv_if_unset("LLAMA_SRV_KEEP_SAMPLER", "1", "requests with the same sampling settings keep the prepared graphs");
+        p.setenv_if_unset("LLAMA_KV_N_PAD", "2048", "a growing chat changes the graphs every 2048 tokens instead of 256");
     }
     return p;
 }

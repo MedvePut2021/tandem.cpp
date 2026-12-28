@@ -444,7 +444,14 @@ llama_context::llama_context(
             set("LLAMA_MOE_STREAM", "2");
             set("LLAMA_MOE_STREAM_READ", "1");
             if (small) {
-                set("LLAMA_MOE_STREAM_BUFS", "1");
+                // Windows, experts in a file mapping the RAM cannot hold: a layer's upload is its SSD read (stream_file_ok), so a second buffer lets
+                // the reads overlap the compute (3060 Ti 8 GB, 16 GB of RAM: 22k prompt 25 -> 15 s). Elsewhere the worker reads ahead into RAM
+#if defined(_WIN32)
+                const bool two = model.arch == LLM_ARCH_QWEN4EXP && host + ((size_t) 2 << 30) > ram && 4*biggest < free;
+#else
+                const bool two = false;
+#endif
+                set("LLAMA_MOE_STREAM_BUFS", two ? "2" : "1");
                 set("LLAMA_MOE_LEND_KEEP", "2");
                 const int ub = getenv("LLAMA_LM_UBATCH") ? std::max(32, atoi(getenv("LLAMA_LM_UBATCH"))) : 1536;
                 cparams.n_ubatch = std::min<uint32_t>(cparams.n_ubatch, ub);
@@ -454,7 +461,7 @@ llama_context::llama_context(
             }
             cparams.n_batch = cparams.n_ctx;
             LLAMA_LOG_INFO("%s: layer-major prompts (%.1f GiB of host experts, %.1f GiB free VRAM, %.1f GiB of RAM): batch %u, ubatch %u%s (LLAMA_LAYER_MAJOR=0: off)\n",
-                __func__, host/1073741824.0, free/1073741824.0, ram/1073741824.0, cparams.n_batch, cparams.n_ubatch, small ? ", one staging buffer" : "");
+                __func__, host/1073741824.0, free/1073741824.0, ram/1073741824.0, cparams.n_batch, cparams.n_ubatch, small && atoi(getenv("LLAMA_MOE_STREAM_BUFS")) == 1 ? ", one staging buffer" : "");
         }
         // the RAM holds the experts, but the link is slow (PCIe 4.0 x8 and below): a token-major prompt streams nearly every expert
         // once per ubatch and waits for the link, a layer-major one streams them once per prompt. Qwen4 UD-Q4_K_XL, 5060 Ti 16 GB
@@ -1269,6 +1276,11 @@ llama_context::llama_context(
                 copy_experts.s_map = true;
                 ovl_staging = 0;
                 LLAMA_LOG_INFO("%s: MoE layer streaming: from the file mapping through a pinned ring (LLAMA_MOE_STREAM_MAPPED=0: off)\n", __func__);
+            } else if (stream_bytes > 0 && !moe_cache->experts_resident() && moe_cache->stream_file_ok()) {
+                copy_experts.s_file = true;
+                copy_experts.s_reader = std::make_unique<llama_mapped_reader>();
+                ovl_staging = 0;
+                LLAMA_LOG_INFO("%s: MoE layer streaming: read from the model file past the page cache through a pinned ring (LLAMA_MOE_STREAM_FILE=0: off)\n", __func__);
             } else if ((stream_bytes > 0 || ovl_staging > 0) && !moe_cache->experts_resident()) {
                 // experts read from the SSD (a file mapping, or store mode without a complete fill): the copies fault and the
                 // earlier path, with its synchronous read-ahead, is faster (pcbox1 128 GB, DeepSeek-V4.1 IQ2_XS mapped: 15.7k
@@ -2836,30 +2848,38 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
 
         n_reused++;
     } else {
-        gf_res_prev_active = nullptr;
-        res->reset();
+        for (int attempt = 0; ; ++attempt) {
+            gf_res_prev_active = nullptr;
+            res->reset();
 
-        ggml_backend_sched_reset(sched.get());
-        ggml_backend_sched_set_eval_callback(sched.get(), cparams.cb_eval, cparams.cb_eval_user_data);
+            ggml_backend_sched_reset(sched.get());
+            ggml_backend_sched_set_eval_callback(sched.get(), cparams.cb_eval, cparams.cb_eval_user_data);
 
-        //const auto t_start_us = ggml_time_us();
+            //const auto t_start_us = ggml_time_us();
 
-        LC_PROF(ggml_graph_n_nodes(res->get_gf()) > 2000 || gparams.ubatch.n_tokens > 64 ? "pu.rebuild.tgt_or_big" : "pu.rebuild.small");
-        gf = model.build_graph(gparams);
+            const auto bparams = attempt == 0 ? gparams : graph_params(res, ubatch, mctx, gtype);
+            LC_PROF(ggml_graph_n_nodes(res->get_gf()) > 2000 || bparams.ubatch.n_tokens > 64 ? "pu.rebuild.tgt_or_big" : "pu.rebuild.small");
+            gf = model.build_graph(bparams);
 
-        //LLAMA_LOG_INFO("graph build time: %.3f ms\n", (ggml_time_us() - t_start_us)/1000.0);
+            //LLAMA_LOG_INFO("graph build time: %.3f ms\n", (ggml_time_us() - t_start_us)/1000.0);
 
-        if (!gf) {
-            LLAMA_LOG_ERROR("%s: failed to initialize graph\n", __func__);
-            ret = GGML_STATUS_FAILED;
-            return nullptr;
-        }
+            if (!gf) {
+                LLAMA_LOG_ERROR("%s: failed to initialize graph\n", __func__);
+                ret = GGML_STATUS_FAILED;
+                return nullptr;
+            }
 
-        llama_prof_scope lc_prof_alloc(gparams.ubatch.n_tokens > 64 || ggml_graph_n_nodes(gf) > 2000 ? "pu.sched_alloc.tgt_or_big" : "pu.sched_alloc.small");
-        if (!ggml_backend_sched_alloc_graph(sched.get(), gf)) {
-            LLAMA_LOG_ERROR("%s: failed to allocate graph\n", __func__);
-            ret = GGML_STATUS_ALLOC_FAILED;
-            return nullptr;
+            llama_prof_scope lc_prof_alloc(bparams.ubatch.n_tokens > 64 || ggml_graph_n_nodes(gf) > 2000 ? "pu.sched_alloc.tgt_or_big" : "pu.sched_alloc.small");
+            if (ggml_backend_sched_alloc_graph(sched.get(), gf)) {
+                break;
+            }
+            // out of device memory: a pooled scheduler's own buffers can go, the main one has the worst case reserved
+            if (attempt > 0 || !graph_pool_give_up()) {
+                LLAMA_LOG_ERROR("%s: failed to allocate graph\n", __func__);
+                ret = GGML_STATUS_ALLOC_FAILED;
+                return nullptr;
+            }
+            res = get_gf_res_prev();
         }
 
         gf_res_prev_active = res;
@@ -4701,6 +4721,26 @@ void llama_context::graph_pool_main() {
     }
 }
 
+bool llama_context::graph_pool_give_up() {
+    if (graph_pool.empty()) {
+        return false;
+    }
+    // the previous batch may still run in one of the pool's buffers
+    for (int i = 0; i < ggml_backend_sched_get_n_backends(sched.get()); ++i) {
+        ggml_backend_synchronize(ggml_backend_sched_get_backend(sched.get(), i));
+    }
+    // all entries go and half as many come back at most: the driver needs some free memory of its own (kernels are loaded at their
+    // first use, and a failure there ends the process)
+    const int k = sched.get() == sched_main ? 0 : (int) graph_pool.size()/2;
+    graph_pool_main();
+    gf_res_prev_active = nullptr;
+    graph_pool.clear();
+    graph_pool_k = k; // graph_pool_reset() makes no more than these again
+    LLAMA_LOG_WARN("%s: out of device memory for a small batch's graph: %d pooled graphs from here on (LLAMA_GRAPH_POOL)\n", __func__, graph_pool_k);
+    graph_pool_reset();
+    return true;
+}
+
 bool llama_context::graph_pool_swap(const llama_ubatch & ubatch, const llama_memory_context_i * mctx, llm_graph_type gtype) {
     auto & cur = gf_res_prev[n_outputs > 0];
     if (cur && gf_res_prev_active == cur.get() && cur->can_reuse(graph_params(cur.get(), ubatch, mctx, gtype))) {
@@ -5399,7 +5439,7 @@ void llama_context::stream_upload(ggml_backend_t backend, int32_t li, int b) {
         auto flush = [&](int64_t end) {
             if (end > run && !noh2d) {
                 int fd; uint64_t a0; size_t len, skip;
-                if (st.s_map || (st.s_read && bnc_mib > 0 && mc->stream_file_range(t, run, 1, fd, a0, len, skip))) {
+                if (st.s_map || st.s_file || (st.s_read && bnc_mib > 0 && mc->stream_file_range(t, run, 1, fd, a0, len, skip))) {
                     bjobs.push_back({ d + run*es, t, run, end - run });
                 } else {
                     put(d + run*es, (const char *) t->data + run*es, (end - run)*es);
@@ -5435,7 +5475,7 @@ void llama_context::stream_upload(ggml_backend_t backend, int32_t li, int b) {
     if (!bjobs.empty()) {
         stream_bounce(bjobs.size(), [&](size_t i, const ggml_tensor *& t, int64_t & e, int64_t & n, char *& dst) {
             t = bjobs[i].t; e = bjobs[i].e; n = bjobs[i].n; dst = bjobs[i].dst;
-        }, (size_t) (st.s_map ? 128 : bnc_mib) << 20);
+        }, (size_t) (st.s_map || st.s_file ? 128 : bnc_mib) << 20);
     }
 }
 
@@ -5479,7 +5519,11 @@ void llama_context::stream_bounce(size_t n_jobs, const std::function<void(size_t
                     continue;
                 }
                 size_t got = 0;
+                if (st.s_file) {
+                    got = st.s_reader->read(p.fd, p.a0, p.len, ring + (size_t) h*half + p.off);
+                }
 #if !defined(_WIN32)
+                else
                 while (got < p.len) {
                     const ssize_t r = pread(p.fd, ring + (size_t) h*half + p.off + got, p.len - got, (off_t) (p.a0 + got));
                     if (r <= 0) {
@@ -5526,12 +5570,18 @@ void llama_context::stream_bounce(size_t n_jobs, const std::function<void(size_t
         job(j, t, e, n, dst);
         const size_t es = t->nb[2];
         // pieces of as many whole experts as fit a half (at least one)
-        const int64_t per = std::max<int64_t>(1, (int64_t) ((st.s_map ? std::min<size_t>(half, 4u << 20) : half - 2*4096)/es));
+        const int64_t per = std::max<int64_t>(1, (int64_t) ((st.s_map || st.s_file ? std::min<size_t>(half, 4u << 20) : half - 2*4096)/es));
         for (int64_t k = 0; k < n; ) {
             int64_t m = std::min(per, n - k);
             int fd; uint64_t a0; size_t len, skip;
             if (st.s_map) {
                 fd = -1; a0 = (uint64_t) (uintptr_t) ((const char *) t->data + (e + k)*es); len = (size_t) m*es; skip = 0;
+            } else if (st.s_file) {
+                uint64_t o;
+                GGML_ASSERT(st.s_reader->find((const char *) t->data + (e + k)*es, (size_t) m*es, fd, o) && "MoE layer streaming: file range");
+                a0   = o & ~(uint64_t) (llama_mapped_reader::align - 1);
+                skip = (size_t) (o - a0);
+                len  = GGML_PAD(skip + (size_t) m*es, llama_mapped_reader::align);
             } else {
                 GGML_ASSERT(mc->stream_file_range(t, e + k, m, fd, a0, len, skip));
             }

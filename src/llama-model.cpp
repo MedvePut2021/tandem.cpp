@@ -2329,9 +2329,21 @@ void llama_model_base::load_tensors_ple_gpu() {
     const uintptr_t b = (uintptr_t) per_layer_tok_embd->data & ~(uintptr_t) (page - 1);
     const uintptr_t e = ((uintptr_t) per_layer_tok_embd->data + ggml_nbytes(per_layer_tok_embd) + page - 1) & ~(uintptr_t) (page - 1);
     const int64_t t0 = ggml_time_us();
-    ple_host_mapped = reg_fn((void *) b, e - b);
-    LLAMA_LOG_INFO("%s: LLAMA_PLE_GPU: %s %.2f GiB of '%s' (%s) in %.1f s\n", __func__, ple_host_mapped ? "registered" : "FAILED to register",
-        (e - b)/1073741824.0, per_layer_tok_embd->name, ggml_backend_buffer_name(per_layer_tok_embd->buffer), (ggml_time_us() - t0)/1e6);
+    // AMD's driver registers file pages without pinning them. When memory runs short the kernel reclaims them first, and the driver
+    // suspends all of the process's GPU queues until they are mapped again (7900 XTX, Linux 7.0: pauses of up to a minute). So the
+    // table goes into the anonymous copy below. LLAMA_PLE_GPU_FILE=1: register the file pages, 0: never
+    bool file_pages = true;
+#ifdef __linux__
+    file_pages = strcmp(ggml_backend_reg_name(reg), "ROCm") != 0;
+    if (const char * v = getenv("LLAMA_PLE_GPU_FILE")) {
+        file_pages = atoi(v) != 0;
+    }
+#endif
+    if (file_pages) {
+        ple_host_mapped = reg_fn((void *) b, e - b);
+        LLAMA_LOG_INFO("%s: LLAMA_PLE_GPU: %s %.2f GiB of '%s' (%s) in %.1f s\n", __func__, ple_host_mapped ? "registered" : "FAILED to register",
+            (e - b)/1073741824.0, per_layer_tok_embd->name, ggml_backend_buffer_name(per_layer_tok_embd->buffer), (ggml_time_us() - t0)/1e6);
+    }
 #ifdef __linux__
     // file-backed pages cannot be pinned on newer kernels: register an anonymous copy (LLAMA_PLE_GPU_COPY=0 keeps the CPU path,
     // =1 forces the copy). By default only when the RAM holds the whole model beside it: the pinned copy cannot be evicted, so on a

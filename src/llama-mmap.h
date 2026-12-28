@@ -88,3 +88,20 @@ using llama_memory_ranges = std::vector<llama_memory_range>;
 
 // Prefetch the host pages covering these memory ranges.
 void llama_prefetch(llama_memory_ranges mr);
+
+// reads ranges of file mappings from their files, past the page cache (O_DIRECT / FILE_FLAG_NO_BUFFERING), from any number of threads
+struct llama_mapped_reader {
+    static constexpr size_t align = 4096;
+
+    llama_mapped_reader();
+    ~llama_mapped_reader();
+
+    // the file and the offset behind a mapped address; false: not a file mapping, or the file cannot be opened
+    bool find(const void * addr, size_t size, int & file, uint64_t & offs);
+    // offs, size and dst aligned; returns the bytes read (short at the end of the file)
+    size_t read(int file, uint64_t offs, size_t size, void * dst) const;
+
+private:
+    struct impl;
+    std::unique_ptr<impl> pimpl;
+};

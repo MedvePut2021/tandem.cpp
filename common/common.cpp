@@ -1934,7 +1934,11 @@ struct llama_context_params common_context_params_to_llama(const common_params &
         const char * dx = getenv("LLAMA_MOE_DRAFT_EXTRA_MIB");
         const bool eagle3 = std::find(params.speculative.types.begin(), params.speculative.types.end(),
             COMMON_SPECULATIVE_TYPE_DRAFT_EAGLE3) != params.speculative.types.end();
-        cparams.moe_cache_margin += sz + (size_t) (dx ? std::max(0, atoi(dx)) : eagle3 ? 1024 : 512)*1024*1024;
+        // a DSpark draft has the same extras (788 MiB of compute buffer and 288 MiB of hidden states with Inkling-2-Mini): 512 ran out of memory on
+        // an 8 GB card, 1024 ran clean (2026-12-27)
+        const bool dspark = std::find(params.speculative.types.begin(), params.speculative.types.end(),
+            COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK) != params.speculative.types.end();
+        cparams.moe_cache_margin += sz + (size_t) (dx ? std::max(0, atoi(dx)) : eagle3 || dspark ? 1024 : 512)*1024*1024;
         cparams.moe_cache_margin_draft = cparams.moe_cache_margin - common_moe_cache_margin(params.moe_cache_margin);
         if (dft.p_min > 0.0f) {
             // drafts cut short by p_min give verify batches of every size up to n_max+1, and each size keeps its own CUDA

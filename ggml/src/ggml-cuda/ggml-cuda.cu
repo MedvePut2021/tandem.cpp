@@ -4955,9 +4955,24 @@ static bool ggml_cuda_li_gather_defer(ggml_backend_cuda_context & ctx, const ggm
     while (base->view_src) {
         base = base->view_src;
     }
+    // the allocator may give the ids' memory (an input's too) to any node after the GET_ROWS, their last use: the deferred read would take that
+    // node's values as row numbers (2026-12-28: illegal memory access after a 22k prompt, RTX 3060 Ti; elsewhere wrong rows without an error)
+    auto overlaps = [](const ggml_tensor * a, const ggml_tensor * b) {
+        const char * a0 = (const char *) a->data;
+        const char * b0 = (const char *) b->data;
+        return a0 < b0 + ggml_nbytes(b) && b0 < a0 + ggml_nbytes(a);
+    };
     int jr = -1;
     for (int j = i + 1; j < cgraph->n_nodes && j <= i + 16; ++j) {
         const ggml_tensor * n = cgraph->nodes[j];
+        if (!ggml_cuda_is_view_or_noop(n) && (overlaps(n, ids) || overlaps(n, src))) {
+            static bool said = false;
+            if (!said) {
+                said = true;
+                GGML_LOG_INFO("%s: %s reuses the memory of the row numbers of %s: gathered as usual\n", __func__, n->name, gr->name);
+            }
+            return false;
+        }
         if (jr < 0 && n->op == GGML_OP_RESHAPE && n->src[0] == gr) {
             if (ggml_node_get_use_count(cgraph, j) != 1 || (n->flags & GGML_TENSOR_FLAG_OUTPUT)) {
                 return false;

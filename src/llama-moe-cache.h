@@ -123,6 +123,7 @@ public:
     // first expert starts skip bytes in); false when w has no arena part
     bool stream_file_range(const ggml_tensor * w, int64_t e, int64_t n, int & fd, uint64_t & a0, size_t & len, size_t & skip) const;
     bool   flex_in() const;     // allocated (not lent out)
+    bool   stream_file_ok() const;   // layer streaming with direct reads of the mapped file, which the RAM cannot hold (LLAMA_MOE_STREAM_FILE)
     bool   stream_mapped_ok() const; // layer streaming from a file mapping the RAM holds (LLAMA_MOE_STREAM_MAPPED)
     uint32_t pool_fit(int64_t n_tokens) const; // the ubatch for n_tokens <= 32: n_tokens, or 8 where some layer's pool cannot hold all they may pick
     size_t flex_lendable() const; // bytes a release would lend now (KV on demand shrinks the pools; whole chunks)
