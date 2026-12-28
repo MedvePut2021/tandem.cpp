@@ -24,6 +24,11 @@
 
 struct llama_model;
 
+// the experts are read from a file mapping (no pinned copy) and the page cache cannot hold them all beside what else the RAM holds now:
+// host bytes + 2 GiB + 1/16 of the RAM over the available RAM. Kept there they thrash (Qwen4 UD-Q4_K_XL, 6 GB card, 20 / 22 GB of RAM: 11 tok/s after a
+// 16k prompt vs 40-60 with the cache's own RAM copy, store mode; 2026-12-25)
+bool llama_moe_mapped_tight(const llama_model & model, size_t host);
+
 // the RAM this process can fill (Linux; Windows: the physical RAM): MemTotal, or a smaller memory limit of its cgroup: v2 memory.max of its cgroup or one
 // above it, including the namespace root a container sees as "0::/" (Docker, Podman), or v1 memory.limit_in_bytes; 0: unknown.
 // Inline: the server uses it too. root: a prefix for /proc and /sys (tests)
@@ -118,7 +123,12 @@ public:
     // first expert starts skip bytes in); false when w has no arena part
     bool stream_file_range(const ggml_tensor * w, int64_t e, int64_t n, int & fd, uint64_t & a0, size_t & len, size_t & skip) const;
     bool   flex_in() const;     // allocated (not lent out)
+    bool   stream_mapped_ok() const; // layer streaming from a file mapping the RAM holds (LLAMA_MOE_STREAM_MAPPED)
+    uint32_t pool_fit(int64_t n_tokens) const; // the ubatch for n_tokens <= 32: n_tokens, or 8 where some layer's pool cannot hold all they may pick
+    size_t flex_lendable() const; // bytes a release would lend now (KV on demand shrinks the pools; whole chunks)
     void   flex_release();
+    size_t vram_take(size_t bytes);   // LLAMA_KV_ONDEMAND: the KV cache unmapped bytes, grow the pools back within them
+    size_t vram_give(size_t bytes);   // LLAMA_KV_ONDEMAND: unmap pool tail slots for the KV cache, returns the bytes freed
     void   flex_restore();
     void   refill_step();      // LLAMA_MOE_LEND_REFILL: the experts the last lend evicted, back after the prompt
 
@@ -156,7 +166,7 @@ public:
     bool hybrid_enabled() const;
 
     // true once after the gate switched the CPU path on or off: the previous graph must not be reused
-    bool take_graph_change() const;
+    bool take_graph_change(uint64_t & seen) const;
 
     // LLAMA_MOE_SHADOW (slipstream for models read from the SSD): while on, decode ubatches neither upload nor evict experts,
     // the CPU computes the missed experts that are in RAM, and the ones still on the SSD are left out (their contribution is
@@ -242,6 +252,8 @@ public:
     // large-batch copy callback, once per ubatch and layer after the selected experts were read (ids_data, with ids' strides):
     // takes the CPU's experts out of used and rewrites ids and the router weights on the device; false if the layer has no share
     bool prefill_plan(ggml_backend_t backend, const ggml_tensor * w, const ggml_tensor * ids, std::vector<int32_t> & ids_data, std::vector<bool> & used);
+    // the expert ids of a prompt ubatch near the prompt's end (LLAMA_MOE_REFILL_TAIL): what the refill after the prompt loads first
+    void prompt_tail(const ggml_tensor * w, const int32_t * ids, int64_t n_used, int64_t n_tok, size_t nb0, size_t nb1, int32_t ub);
     // LLAMA_MOE_ARENA_MIB=auto (store mode): read a prompt layer's used experts the VRAM cache lacks into the arena, then
     // the prompt's copies take them from there (arena_expert, nullptr: from the mapping)
     void prefill_arena(const ggml_tensor * w, const std::vector<bool> & used);

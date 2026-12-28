@@ -1087,6 +1087,9 @@ extern "C" {
     // Returns the batch index (>= 0), or the llama_batch_ext_add() error codes.
     LLAMA_API int32_t llama_batch_ext_add_embd_row(struct llama_batch_ext * batch, llama_seq_id seq_id, int32_t row);
 
+    // Same as llama_batch_ext_set_embd_state(), without a copy: embd.data must stay valid and unchanged until the batch is decoded
+    LLAMA_API bool llama_batch_ext_set_embd_state_ref(struct llama_batch_ext * batch, int32_t idx, struct llama_embd embd);
+
     // The state of entry idx is row `row` of the h_nextn device buffer of the context set with llama_set_ctx_state_src().
     // All entries of a batch have a state row, or none.
     LLAMA_API bool llama_batch_ext_set_embd_state_row(struct llama_batch_ext * batch, int32_t idx, int32_t row);
@@ -1486,6 +1489,10 @@ extern "C" {
     // and stops the 1-token graph input from overwriting the chain buffers; after each chained 1-token decode,
     // record(step) keeps its greedy token; end() waits and returns the n recorded tokens
     LLAMA_API bool llama_mtp_chain_enabled(const struct llama_context * ctx);
+    // a prompt pass of an MTP draft context in several llama_process() calls: while held, the larger ubatch and the staged expert layer
+    // of the first call serve the next ones; hold = false gives their memory back (call it after the last one, also on failure)
+    LLAMA_API void llama_mtp_pass_hold(struct llama_context * ctx, bool hold);
+
     LLAMA_API void llama_mtp_chain_begin (struct llama_context * ctx, llama_token token, const float * h);
     LLAMA_API void llama_mtp_chain_record(struct llama_context * ctx, int32_t step);
     LLAMA_API void llama_mtp_chain_end   (struct llama_context * ctx, llama_token * out, int32_t n);

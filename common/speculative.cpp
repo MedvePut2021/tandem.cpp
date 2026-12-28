@@ -2019,11 +2019,17 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         const int32_t n_all = batch.size();
         const int32_t n_max = std::max<int32_t>(1, (int32_t) llama_n_batch(params.ctx_dft));
         int32_t rc = 0;
+        if (n_all > n_max) {
+            llama_mtp_pass_hold(params.ctx_dft, true);
+        }
         for (int32_t off = 0; off < n_all && rc == 0; off += n_max) {
             llama_prof_scope lc_prof_fb("mtp.flush.get_batch");
             llama_batch_ext * fb = n_all <= n_max ? batch.get() : batch.get_sub_batch(off, std::min(n_max, n_all - off));
             lc_prof_fb.~llama_prof_scope(); new (&lc_prof_fb) llama_prof_scope("mtp.flush.process");
             rc = llama_process(params.ctx_dft, LLAMA_PROCESS_TYPE_DECODE, fb);
+        }
+        if (n_all > n_max) {
+            llama_mtp_pass_hold(params.ctx_dft, false);
         }
         if (rc != 0) {
             SPC_ERR("llama_process(ctx_dft) for the deferred batch failed rc=%d\n", (int) rc);
@@ -2205,7 +2211,34 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
 
         const size_t row_bytes = (size_t) n_embd * sizeof(float);
 
-        const bool use_defer = defer && !batch_in.has_embd();
+        // LLAMA_MTP_PROMPT_NOW (default 1; 0: stash as before): a prompt batch (more tokens than the draft's ubatch) is not stashed: the draft
+        // decodes it now, straight from the target's host rows. The stash copied every row (~10 KB a token, 166 ms for 16k
+        // tokens on pcbox, mostly page faults: draft() frees the buffer each time) for a decode that follows before the first
+        // token anyway. Same rows, same order
+        static const bool prompt_now = !getenv("LLAMA_MTP_PROMPT_NOW") || atoi(getenv("LLAMA_MTP_PROMPT_NOW")) != 0;
+        const bool now = defer && prompt_now && n_tokens > (int32_t) llama_n_ubatch(ctx_dft);
+        if (now) {
+            // earlier stashed tokens first, in order
+            LC_PROF("mtp.proc.flush");
+            if (!flush_stash()) {
+                return false;
+            }
+        }
+        if (now) {
+            LC_PROF("mtp.proc.sync_tgt");
+            llama_synchronize(ctx_tgt);
+            // as in flush_stash(): the batch wins over a stale stash of a restarted sequence
+            auto * mem = llama_get_memory(ctx_dft);
+            for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
+                if (i_batch_beg[seq_id] >= 0) {
+                    const llama_pos p0 = batch_in.tokens[i_batch_beg[seq_id]].pos[0];
+                    if (p0 <= llama_memory_seq_pos_max(mem, seq_id)) {
+                        llama_memory_seq_rm(mem, seq_id, p0, -1);
+                    }
+                }
+            }
+        }
+        const bool use_defer = defer && !now && !batch_in.has_embd();
         if (use_defer) {
             // an earlier stash (no draft since) is decoded first, in order
             {
@@ -2244,6 +2277,17 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                     st.pos.push_back(t.pos[0]);
                     st.h.insert(st.h.end(), h_row, h_row + n_embd);
                 }
+            }
+        }
+
+        // LLAMA_MTP_UBATCH_LENT (test switch): a prompt's stash is decoded now, right after the target's prompt, while the
+        // target's expert cache slots are still lent (its next small batch restores them): the draft's pass then runs in larger
+        // ubatches in that free VRAM. Same rows, same order as the deferred flush at the next call
+        static const bool flush_now = getenv("LLAMA_MTP_UBATCH_LENT") && atoi(getenv("LLAMA_MTP_UBATCH_LENT")) > 0;
+        if (use_defer && flush_now && n_tokens > (int) llama_n_ubatch(ctx_dft)) {
+            LC_PROF("mtp.proc.flush_now");
+            if (!flush_stash()) {
+                return false;
             }
         }
 
@@ -2305,7 +2349,29 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                     llama_set_nextn_layer_offset(ctx_dft, head);
                 }
 
-                const int32_t rc = llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch.get());
+                // in pieces of the draft context's batch size, as flush_stash()
+                const int32_t n_all = batch.size();
+                const int32_t n_piece = std::max<int32_t>(1, (int32_t) llama_n_batch(ctx_dft));
+                int32_t rc = 0;
+                if (n_all > n_piece) {
+                    llama_mtp_pass_hold(ctx_dft, true);
+                }
+                for (int32_t off = 0; off < n_all && rc == 0; off += n_piece) {
+                    llama_batch_ext * fb;
+                    {
+                        LC_PROF("mtp.now.get_batch");
+                        // the rows stay in the target's output buffer until its next decode: no copies on the way to the device
+                        static const bool use_ref = !getenv("LLAMA_MTP_STATE_REF") || atoi(getenv("LLAMA_MTP_STATE_REF")) != 0; // 0: copies (A/B)
+                        batch.state_ref = now && use_ref;
+                        fb = n_all <= n_piece ? batch.get() : batch.get_sub_batch(off, std::min(n_piece, n_all - off));
+                        batch.state_ref = false;
+                    }
+                    LC_PROF("mtp.now.process");
+                    rc = llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, fb);
+                }
+                if (n_all > n_piece) {
+                    llama_mtp_pass_hold(ctx_dft, false);
+                }
                 if (rc != 0) {
                     SPC_ERR("llama_process(ctx_dft) head=%d failed rc=%d (pos=%d)\n",
                             head, (int) rc, (int) batch_in.tokens[0].pos[0]);

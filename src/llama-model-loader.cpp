@@ -819,6 +819,62 @@ llama_model_loader::llama_model_loader(
         llm_kv = LLM_KV(llm_arch_from_string(arch_name));
     }
 
+    // tandem.cpp: LLAMA_MTP_GRAFT_FILE=<GGUF> (set by the argument parser for LLAMA_MTP_GRAFT=1 and -md <MTP head>): the head's tensors
+    // take the place of the model's own MTP layer, so a newer head drafts from inside the target: its experts share the target's
+    // expert cache, and there is no second model. Its other tensors (embedding, output, norms) are the model's own, left out
+    if (const char * gf = getenv("LLAMA_MTP_GRAFT_FILE"); gf && *gf && load_mtp && !fname.empty() && fname != gf) {
+        std::string pre;
+        for (const auto & kv : weights_map) {
+            int il = -1;
+            if (kv.first.find(".nextn.") != std::string::npos && sscanf(kv.first.c_str(), "blk.%d.", &il) == 1) {
+                pre = "blk." + std::to_string(il) + ".";
+                break;
+            }
+        }
+        if (pre.empty()) {
+            throw std::runtime_error(format("%s: LLAMA_MTP_GRAFT: %s has no MTP layer of its own to replace", __func__, fname.c_str()));
+        }
+        ggml_context * ctx = nullptr;
+        gguf_init_params gp = { /*.no_alloc =*/ true, /*.ctx =*/ &ctx };
+        gguf_context_ptr g(gguf_init_from_file(gf, gp));
+        ggml_context_ptr ctx_ptr(ctx);
+        if (!g) {
+            throw std::runtime_error(format("%s: LLAMA_MTP_GRAFT: failed to read %s", __func__, gf));
+        }
+        size_t n_own = 0, n_new = 0;
+        for (const auto & kv : weights_map) {
+            n_own += kv.first.rfind(pre, 0) == 0;
+        }
+        for (ggml_tensor * cur = ggml_get_first_tensor(ctx); cur; cur = ggml_get_next_tensor(ctx, cur)) {
+            if (std::string(cur->name).rfind(pre, 0) != 0) {
+                continue;
+            }
+            const auto it = weights_map.find(cur->name);
+            if (it == weights_map.end() || !ggml_are_same_shape(it->second.tensor, cur)) {
+                throw std::runtime_error(format("%s: LLAMA_MTP_GRAFT: %s of %s does not match the model's MTP layer", __func__, cur->name, gf));
+            }
+            n_new++;
+        }
+        if (n_new != n_own) {
+            throw std::runtime_error(format("%s: LLAMA_MTP_GRAFT: %s has %zu of the MTP layer's %zu tensors", __func__, gf, n_new, n_own));
+        }
+        files.emplace_back(new llama_file(gf, "rb", use_direct_io));
+        contexts.emplace_back(std::move(ctx_ptr));
+        for (ggml_tensor * cur = ggml_get_first_tensor(ctx); cur; cur = ggml_get_next_tensor(ctx, cur)) {
+            if (std::string(cur->name).rfind(pre, 0) != 0) {
+                continue;
+            }
+            const auto it = weights_map.find(cur->name);
+            n_elements -= ggml_nelements(it->second.tensor);
+            n_bytes    -= ggml_nbytes(it->second.tensor);
+            weights_map.erase(it);
+            n_elements += ggml_nelements(cur);
+            n_bytes    += ggml_nbytes(cur);
+            weights_map.emplace(cur->name, llama_tensor_weight(files.back().get(), (uint16_t) (files.size() - 1), g.get(), cur));
+        }
+        LLAMA_LOG_INFO("%s: the MTP layer's %zu tensors (%s*) come from %s (LLAMA_MTP_GRAFT)\n", __func__, n_new, pre.c_str(), gf);
+    }
+
     n_kv      = gguf_get_n_kv(metadata);
     n_tensors = weights_map.size();
 
@@ -1403,10 +1459,28 @@ struct ggml_tensor * llama_model_loader::create_tensor(
 
         ggml_backend_buffer_type_t buft = nullptr;
 
+        // tandem.cpp: the experts of an MTP (nextn) layer stay on the device when the only override that would send them to
+        // the CPU names no layer (-cmoe's "exps=CPU"). The draft runs that layer n_max times per token: with its experts in
+        // RAM under the expert cache, drafting with the model's own MTP layer was 24% (16 GB card) to 39% (8 GB) slower than
+        // the same weights as a separate head, whose experts load to the GPU; on the GPU both run at the same speed (Qwen4-35B
+        // UD-Q4_K_XL, pcbox 2026-12-18). An override that names the layer ("blk.40...", -ncmoe) still applies.
+        // Only in a file that also holds the model's other layers: a separate head file (-md) keeps its overrides, so a small
+        // card's "-otd _exps=CPU" still puts the head's experts in RAM. LLAMA_MTP_EXPS_GPU=0: the old placement
+        static const bool mtp_exps_gpu = [] { const char * e = getenv("LLAMA_MTP_EXPS_GPU"); return !(e && strcmp(e, "0") == 0); }();
+        bool mtp_exps = mtp_exps_gpu && hparams.n_layer_nextn > 0 && tn.bid >= (int) hparams.n_layer() &&
+            (tn.tensor == LLM_TENSOR_FFN_GATE_EXPS || tn.tensor == LLM_TENSOR_FFN_UP_EXPS || tn.tensor == LLM_TENSOR_FFN_DOWN_EXPS ||
+             tn.tensor == LLM_TENSOR_FFN_GATE_UP_EXPS);
+        if (mtp_exps) {
+            mtp_exps = std::any_of(weights_map.begin(), weights_map.end(), [](const auto & w) { return w.first.rfind("blk.0.", 0) == 0; });
+        }
+
         // check overrides
         if (tensor_buft_overrides) {
             std::string tensor_name = tn.str();
             for (const auto * overrides = tensor_buft_overrides; overrides->pattern != nullptr; ++overrides) {
+                if (mtp_exps && overrides->buft == ggml_backend_cpu_buffer_type() && strstr(overrides->pattern, "blk") == nullptr) {
+                    continue;
+                }
                 std::regex pattern(overrides->pattern);
                 if (std::regex_search(tensor_name, pattern)) {
                     if (overrides->buft == ggml_backend_cpu_buffer_type()) {
@@ -1544,10 +1618,14 @@ struct ggml_tensor * llama_model_loader::create_tensor(
     // LLAMA_MTP_EXPERT_TYPE=<type> (e.g. q4_K; 0 = off): the experts of an MTP (nextn) layer that go to a device are
     // requantized while loading (dequantized rows, then quantized). The draft only proposes tokens and the target verifies
     // them, so this changes acceptance at most, never the output; the VRAM saved goes to the MoE cache.
+    // Also in RAM when they go through the target's expert cache (LLAMA_MTP_SHARE_CACHE): smaller slots and uploads. With a
+    // file mapping they get a buffer of their own
+    const char * share_env = getenv("LLAMA_MTP_SHARE_CACHE");
+    const bool share_host = share_env && atoi(share_env) != 0 && ggml_backend_buft_is_host(buft);
     if (const char * te = getenv("LLAMA_MTP_EXPERT_TYPE"); te && *te && strcmp(te, "0") != 0 &&
             hparams.n_layer_nextn > 0 && tn.bid >= (int) hparams.n_layer() &&
             (tn.tensor == LLM_TENSOR_FFN_GATE_EXPS || tn.tensor == LLM_TENSOR_FFN_UP_EXPS || tn.tensor == LLM_TENSOR_FFN_DOWN_EXPS) &&
-            tn.suffix != nullptr && strcmp(tn.suffix, "weight") == 0 && !ggml_backend_buft_is_host(buft) && !is_lazy) {
+            tn.suffix != nullptr && strcmp(tn.suffix, "weight") == 0 && (!ggml_backend_buft_is_host(buft) || share_host) && !is_lazy) {
         ggml_type dt = GGML_TYPE_COUNT;
         for (int t = 0; t < GGML_TYPE_COUNT; ++t) {
             const char * name = ggml_type_name((ggml_type) t);
@@ -1564,7 +1642,13 @@ struct ggml_tensor * llama_model_loader::create_tensor(
             t_meta.nb[1] = ggml_row_size(dt, t_meta.ne[0]);
             for (int d = 2; d < GGML_MAX_DIMS; ++d) t_meta.nb[d] = t_meta.nb[d-1] * t_meta.ne[d-1];
             buft = buft_for_tensor(&t_meta);
-            if (buft == nullptr || ggml_backend_buft_is_host(buft)) {
+            if (share_host && use_mmap) {
+                // not in the file as this type: an allocated (pinned) host buffer instead of the mapping
+                ggml_backend_dev_t gpu = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_GPU);
+                ggml_backend_buffer_type_t hb = gpu ? ggml_backend_dev_host_buffer_type(gpu) : nullptr;
+                buft = hb ? hb : buft;
+            }
+            if (buft == nullptr || ggml_backend_buft_is_host(buft) != share_host) {
                 throw std::runtime_error(format("LLAMA_MTP_EXPERT_TYPE: no device buffer for %s as %s", tn.str().c_str(), ggml_type_name(dt)));
             }
             requant[tn.str()] = st;

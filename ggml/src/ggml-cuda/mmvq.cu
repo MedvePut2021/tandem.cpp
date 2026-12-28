@@ -1593,6 +1593,148 @@ static std::pair<dim3, dim3> calc_launch_params(
     return {block_nums, block_dims};
 }
 
+// Single-token MoE expert mat-vec with L lanes per row (L = 16 or 32) and 256 threads per block. Few vec_dot items per row
+// (Qwen4 down, K = 512: 16 items) left most lanes of mul_mat_vec_q idle: a 16-lane row keeps every lane busy. Optional
+// fusion: gate + GLU, biases, the shared expert as an extra channel; the MoE cache's skip slot (INT32_MIN) and host fetch
+// (negative id) as in mul_mat_vec_q.
+static constexpr int mmvq_ids_sub_nt = 256;
+
+template <ggml_type type, int L, bool has_fusion>
+__launch_bounds__(mmvq_ids_sub_nt, 1)
+static __global__ void mul_mat_vec_q_ids_sub(
+        const void * vx_ptr, const void * vy_ptr, const int32_t * ids_ptr, const ggml_cuda_mm_fusion_args_device fusion,
+        float * dst_ptr, const uint32_t ncols_x, const uint32_t nrows_x, const uint3 nchannels_y, const uint32_t stride_row_x,
+        const uint32_t stride_channel_x, const uint32_t stride_channel_y, const uint32_t stride_channel_dst) {
+    const void    * GGML_CUDA_RESTRICT vx  = vx_ptr;
+    const void    * GGML_CUDA_RESTRICT vy  = vy_ptr;
+    const int32_t * GGML_CUDA_RESTRICT ids = ids_ptr;
+    float         * GGML_CUDA_RESTRICT dst = dst_ptr;
+
+    constexpr int qk  = ggml_cuda_type_traits<type>::qk;
+    constexpr int qi  = ggml_cuda_type_traits<type>::qi;
+    constexpr int vdr = get_vdr_mmvq(type);
+    constexpr int ipb = qi/vdr; // vec_dot items per block
+    constexpr vec_dot_q_cuda_t vec_dot_q_cuda = get_vec_dot_q_cuda(type);
+
+    const bool     shared_expert = has_fusion && fusion.shared_up != nullptr && blockIdx.y == gridDim.y - 1;
+    const uint32_t channel_dst   = shared_expert ? 0 : blockIdx.y;
+    const int      t             = threadIdx.x % L;
+    const uint32_t row           = blockIdx.x*(mmvq_ids_sub_nt/L) + threadIdx.x/L;
+
+    [[maybe_unused]] const void * vgate = nullptr;
+    if constexpr (has_fusion) {
+        vgate = shared_expert ? fusion.shared_gate : fusion.gate;
+        if (shared_expert) {
+            vx  = fusion.shared_up;
+            dst = fusion.shared_dst;
+        }
+    }
+
+    ggml_cuda_pdl_sync();
+    int32_t        cx        = shared_expert ? 0 : ids[channel_dst];
+    int32_t        cb        = cx; // expert for the biases
+    const uint32_t channel_y = fastmodulo(channel_dst, nchannels_y);
+    const bool     skip      = cx == INT32_MIN;
+    if (skip) {
+        cx = 0;
+    } else if (fusion.host_x != nullptr && cx < 0) {
+        const uint64_t e = (uint64_t) (-cx - 1);
+        vx = fusion.host_x + e*fusion.host_nb;
+        if constexpr (has_fusion) {
+            if (vgate != nullptr) {
+                vgate = fusion.host_gate + e*fusion.host_nb;
+            }
+        }
+        cx = 0;
+        cb = (int32_t) e;
+    }
+
+    const block_q8_1 * y = (const block_q8_1 *) vy + channel_y*stride_channel_y;
+    const int n_items    = (ncols_x/qk)*ipb;
+
+    float sum  = 0.0f;
+    float gsum = 0.0f;
+    if (!skip && row < nrows_x) {
+        const int kbx_offset = cx*stride_channel_x + row*stride_row_x;
+        for (int it = t; it < n_items; it += L) {
+            const int kbx = it / ipb;
+            const int kqs = vdr*(it % ipb);
+            sum += vec_dot_q_cuda(vx, &y[kbx*(qk/QK8_1)], kbx_offset + kbx, kqs);
+            if constexpr (has_fusion) {
+                if (vgate != nullptr) {
+                    gsum += vec_dot_q_cuda(vgate, &y[kbx*(qk/QK8_1)], kbx_offset + kbx, kqs);
+                }
+            }
+        }
+    }
+    sum = warp_reduce_sum<L>(sum);
+    if constexpr (has_fusion) {
+        gsum = warp_reduce_sum<L>(gsum);
+    }
+    if (t != 0 || row >= nrows_x) {
+        return;
+    }
+    float result = sum;
+    if constexpr (has_fusion) {
+        if (!skip) {
+            const uint32_t boff = (shared_expert ? 0 : cb)*stride_channel_dst + row;
+            if (fusion.x_bias != nullptr) {
+                result += ((const float *) fusion.x_bias)[boff];
+            }
+            if (vgate != nullptr) {
+                if (fusion.gate_bias != nullptr) {
+                    gsum += ((const float *) fusion.gate_bias)[boff];
+                }
+                switch (fusion.glu_op) {
+                    case GGML_GLU_OP_SWIGLU:
+                        result *= ggml_cuda_op_silu_single(gsum);
+                        break;
+                    case GGML_GLU_OP_GEGLU:
+                        result *= ggml_cuda_op_gelu_single(gsum);
+                        break;
+                    case GGML_GLU_OP_SWIGLU_OAI:
+                        result = ggml_cuda_op_swiglu_oai_single(gsum, result);
+                        break;
+                    case GGML_GLU_OP_SWIGLU_CLAMP:
+                        result = ggml_cuda_op_swiglu_clamp_single(gsum, result, fusion.glu_limit);
+                        break;
+                    default:
+                        result = result * gsum;
+                        break;
+                }
+            }
+        }
+    }
+    dst[channel_dst*stride_channel_dst + row] = skip ? 0.0f : result;
+}
+
+static constexpr __host__ __device__ bool mmvq_ids_sub_type(ggml_type type) {
+    switch (type) {
+        case GGML_TYPE_Q4_0:
+        case GGML_TYPE_Q4_1:
+        case GGML_TYPE_Q5_0:
+        case GGML_TYPE_Q5_1:
+        case GGML_TYPE_Q8_0:
+        case GGML_TYPE_Q2_K:
+        case GGML_TYPE_Q3_K:
+        case GGML_TYPE_Q4_K:
+        case GGML_TYPE_Q5_K:
+        case GGML_TYPE_Q6_K:
+        case GGML_TYPE_IQ1_S:
+        case GGML_TYPE_IQ1_M:
+        case GGML_TYPE_IQ4_NL:
+        case GGML_TYPE_IQ4_XS:
+        case GGML_TYPE_IQ2_XXS:
+        case GGML_TYPE_IQ2_XS:
+        case GGML_TYPE_IQ2_S:
+        case GGML_TYPE_IQ3_XXS:
+        case GGML_TYPE_IQ3_S:
+            return true;
+        default:
+            return false;
+    }
+}
+
 template<ggml_type type, int c_ncols_dst, bool small_k = false, bool halve_iters = false>
 static void mul_mat_vec_q_switch_fusion(
         const void * vx, const void * vy, const int32_t * ids, const ggml_cuda_mm_fusion_args_device fusion, float * dst,
@@ -1751,8 +1893,13 @@ static void mul_mat_vec_q_switch_ncols_dst(
         const bool is_nvidia_turing_plus  = GGML_CUDA_CC_IS_NVIDIA(cc) && cc >= GGML_CUDA_CC_TURING;
         const bool is_nvidia_pascal_older = GGML_CUDA_CC_IS_NVIDIA(cc) && cc < GGML_CUDA_CC_VOLTA;
 
+        // IQ3_XXS/IQ3_S on Turing+: small_k pays for expert matmuls (Qwen4 down, K = 512: 5060 Ti 41.9 -> 26.1 us, 5090
+        // 10.8 -> 7.6 us for 8 of 256 experts) and dense K <= 1024; dense K = 2048 was 3% slower on the 5090.
+        // GGML_CUDA_MMVQ_SMALLK_IQ3: 0 = never (llama.cpp's rule), 1 = always, unset = this rule.
+        static const int smallk_iq3_env = getenv("GGML_CUDA_MMVQ_SMALLK_IQ3") ? atoi(getenv("GGML_CUDA_MMVQ_SMALLK_IQ3")) : -1;
+        const bool smallk_iq3 = smallk_iq3_env == 1 || (smallk_iq3_env < 0 && (has_ids || ncols_x <= 1024));
         if (is_nvidia_turing_plus) {
-            if (ncols_dst == 1 &&
+            if (ncols_dst == 1 && !smallk_iq3 &&
                     std::find(iq_slow_turing.begin(), iq_slow_turing.end(), type) != iq_slow_turing.end()) {
                 use = false;
             }
@@ -1821,6 +1968,29 @@ static void mul_mat_vec_q_switch_ncols_dst(
                     stream);
             };
 
+                        // GGML_CUDA_MMVQ_IDS_SUB=0 turns the L-lane expert kernel off (A/B); GGML_CUDA_MMVQ_IDS_SUB_MAXI = most vec_dot items
+            // per row it takes (default 128: Qwen4 gate/up K = 2048 is 64 items for IQ types, 128 for Q4_K)
+            static const bool ids_sub_on   = !(getenv("GGML_CUDA_MMVQ_IDS_SUB") && atoi(getenv("GGML_CUDA_MMVQ_IDS_SUB")) == 0);
+            static const int  ids_sub_maxi = getenv("GGML_CUDA_MMVQ_IDS_SUB_MAXI") ? atoi(getenv("GGML_CUDA_MMVQ_IDS_SUB_MAXI")) : 128;
+            if constexpr (mmvq_ids_sub_type(type)) {
+                const int  n_items = blocks_per_row_x*(qi/vdr);
+                const bool fused   = fusion.gate != nullptr || fusion.x_bias != nullptr || fusion.gate_bias != nullptr || fusion.shared_up != nullptr;
+                if (ids_sub_on && has_ids && nsamples_dst == 1 && warp_size == 32 && GGML_CUDA_CC_IS_NVIDIA(cc) &&
+                        fusion.x_scale == nullptr && fusion.gate_scale == nullptr && n_items <= ids_sub_maxi) {
+                    const int  L    = n_items <= 16 ? 16 : 32;
+                    const dim3 block_nums((nrows_x + mmvq_ids_sub_nt/L - 1)/(mmvq_ids_sub_nt/L), nchannels_dst + (fusion.shared_up != nullptr), 1);
+                    const ggml_cuda_kernel_launch_params lp(block_nums, dim3(mmvq_ids_sub_nt, 1, 1), 0, stream);
+                    #define MMVQ_IDS_SUB_LAUNCH(c_L, c_f) ggml_cuda_kernel_launch(mul_mat_vec_q_ids_sub<type, c_L, c_f>, lp, \
+                        vx, vy, ids, fusion, dst, ncols_x, nrows_x, nchannels_y_fd, stride_row_x, stride_channel_x, stride_channel_y, stride_channel_dst)
+                    if (L == 16) {
+                        if (fused) { MMVQ_IDS_SUB_LAUNCH(16, true); } else { MMVQ_IDS_SUB_LAUNCH(16, false); }
+                    } else {
+                        if (fused) { MMVQ_IDS_SUB_LAUNCH(32, true); } else { MMVQ_IDS_SUB_LAUNCH(32, false); }
+                    }
+                    #undef MMVQ_IDS_SUB_LAUNCH
+                    break;
+                }
+            }
             if (should_use_small_k(c_ncols_dst)) {
                 launch(std::true_type{},  std::false_type{});
             } else if (should_halve_iters()) {

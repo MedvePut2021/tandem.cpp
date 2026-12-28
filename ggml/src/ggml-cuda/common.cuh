@@ -1464,6 +1464,12 @@ struct ggml_backend_cuda_context {
     std::string name;
     cudaEvent_t copy_event = nullptr;
 
+    // tandem.cpp: a GET_ROWS left to the LIGHTNING_INDEXER that reads its result (ggml_cuda_li_gather_defer): the indexer
+    // node, the gathered tensor and the row ids; cleared by that indexer and at each graph evaluation
+    const ggml_tensor * li_dst = nullptr;
+    const ggml_tensor * li_src = nullptr;
+    const ggml_tensor * li_ids = nullptr;
+
     ggml_cuda_q8_cache_entry q8_cache[GGML_CUDA_Q8_CACHE_N];
     char *   q8_cache_mem  = nullptr; // allocated once: captured CUDA graphs keep these addresses
 

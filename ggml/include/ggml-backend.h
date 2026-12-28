@@ -384,6 +384,16 @@ extern "C" {
     GGML_API void                 ggml_backend_sched_synchronize(ggml_backend_sched_t sched);
     // GGML_SCHED_BATCH_INPUTS=2: the user input copies are not waited for; call this before overwriting the inputs
     GGML_API void                 ggml_backend_sched_wait_input_copies(ggml_backend_sched_t sched);
+    // tandem.cpp: device copies of a graph's user inputs, for graphs computed again with the same inputs (layer-major prompts:
+    // each ubatch's inputs, once per layer). While a cache is set, the inputs of a split fed only by user inputs are kept on the
+    // device under (key, split) and later taken from there, without a host copy. The caller chooses keys that determine the
+    // inputs' contents, and frees the cache only after the scheduler is synchronized. max_size: bytes; GGML_SCHED_INPUT_CACHE_CHECK=1:
+    // each hit is compared with the host data
+    typedef struct ggml_backend_sched_input_cache * ggml_backend_sched_input_cache_t;
+    GGML_API ggml_backend_sched_input_cache_t ggml_backend_sched_input_cache_new(size_t max_size);
+    GGML_API void                 ggml_backend_sched_input_cache_free(ggml_backend_sched_input_cache_t cache);
+    GGML_API void                 ggml_backend_sched_input_cache_stats(ggml_backend_sched_input_cache_t cache, size_t * size, size_t * n_hits, size_t * n_misses);
+    GGML_API void                 ggml_backend_sched_set_input_cache(ggml_backend_sched_t sched, ggml_backend_sched_input_cache_t cache, uint64_t key); // NULL: off
 
     // Reset all assignments and allocators - must be called before changing the node backends or allocating a new graph.
     // This in effect deallocates all tensors that were previously allocated and leaves them with dangling pointers.

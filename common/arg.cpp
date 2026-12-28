@@ -734,6 +734,20 @@ void common_models_handler_apply(common_models_handler & handler, common_params 
             task.on_done();
         }
     }
+
+    // tandem.cpp: LLAMA_MTP_GRAFT=1 with an MTP head as the draft model (-md): the head replaces the model's own MTP layer at load
+    // (llama-model-loader.cpp) and the model drafts with that; no second model
+    if (const char * gr = getenv("LLAMA_MTP_GRAFT"); gr && atoi(gr) != 0 && !params.speculative.draft.mparams.path.empty() &&
+            std::find(params.speculative.types.begin(), params.speculative.types.end(), COMMON_SPECULATIVE_TYPE_DRAFT_MTP) != params.speculative.types.end() &&
+            std::all_of(params.speculative.types.begin(), params.speculative.types.end(), [](common_speculative_type t) {
+                return t == COMMON_SPECULATIVE_TYPE_DRAFT_MTP || t == COMMON_SPECULATIVE_TYPE_NONE; })) {
+#if defined(_WIN32)
+        _putenv_s("LLAMA_MTP_GRAFT_FILE", params.speculative.draft.mparams.path.c_str());
+#else
+        setenv("LLAMA_MTP_GRAFT_FILE", params.speculative.draft.mparams.path.c_str(), 1);
+#endif
+        params.speculative.draft.mparams = {};
+    }
 }
 
 //
@@ -2345,9 +2359,11 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
     ).set_sampling());
     add_opt(common_arg(
         {"-bs", "--backend-sampling"},
-        "enable backend sampling (experimental) (default: disabled)",
-        [](common_params & params) {
-            params.sampling.backend_sampling = true;
+        {"--no-backend-sampling"},
+        "sample on the GPU instead of the CPU (experimental; requests with a grammar, a reasoning budget or n_probs fall back to the CPU) "
+        "(default: disabled in llama-server, enabled in tandem-server)",
+        [](common_params & params, bool value) {
+            params.sampling.backend_sampling = value;
         }
     ).set_sampling().set_env("LLAMA_ARG_BACKEND_SAMPLING"));
     add_opt(common_arg(

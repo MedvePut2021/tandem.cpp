@@ -11434,6 +11434,75 @@ struct test_lightning_indexer : public test_case {
     }
 };
 
+// GGML_OP_LIGHTNING_INDEXER over GET_ROWS of a cache view (qwen4exp QSA pooled keys): the CUDA backend skips the gather and
+// the indexer reads the rows in place (ggml_cuda_li_gather_defer)
+struct test_lightning_indexer_gather : public test_case {
+    const int64_t nh, n_cells, n_pool, nb;
+    const ggml_type type_K;
+
+    std::string vars() override {
+        return VARS_TO_STR5(nh, n_cells, n_pool, nb, type_K);
+    }
+
+    double max_nmse_err() override {
+        return 1e-6;
+    }
+
+    // one graph, as the model runs it: node by node evaluation would keep the gather
+    bool run_whole_graph() override {
+        return true;
+    }
+
+    test_lightning_indexer_gather(int64_t nh = 4, int64_t n_cells = 1024, int64_t n_pool = 200, int64_t nb = 1, ggml_type type_K = GGML_TYPE_F16)
+        : nh(nh), n_cells(n_cells), n_pool(n_pool), nb(nb), type_K(type_K) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        const int64_t hsk = 128;
+        // cache rows: raw key | pooled key
+        ggml_tensor * cache = ggml_new_tensor_2d(ctx, type_K, 2*hsk, n_cells);
+        ggml_set_name(cache, "cache");
+        ggml_tensor * pooled = ggml_view_2d(ctx, cache, hsk, n_cells, cache->nb[1], ggml_row_size(type_K, hsk));
+
+        ggml_tensor * ids = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, n_pool);
+        ggml_set_name(ids, "ids");
+
+        ggml_tensor * k = ggml_get_rows(ctx, pooled, ids);
+        k = ggml_reshape_3d(ctx, k, hsk, 1, n_pool);
+
+        ggml_tensor * q = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, hsk, nh, nb, 1);
+        ggml_set_name(q, "q");
+        ggml_tensor * w = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, nh, nb, 1, 1);
+        ggml_set_name(w, "w");
+        ggml_tensor * m = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, n_pool, nb, 1, 1);
+        ggml_set_name(m, "m");
+
+        ggml_tensor * out = ggml_lightning_indexer(ctx, q, k, w, m);
+        ggml_set_name(out, "out");
+        return out;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        std::random_device rd;
+        std::default_random_engine rng(rd());
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+            if (strcmp(t->name, "m") == 0) {
+                init_tensor_kq_mask(t);
+            } else if (strcmp(t->name, "ids") == 0) {
+                std::vector<int32_t> cells(n_cells);
+                for (int64_t i = 0; i < n_cells; ++i) {
+                    cells[i] = (int32_t) i;
+                }
+                std::shuffle(cells.begin(), cells.end(), rng);
+                ggml_backend_tensor_set(t, cells.data(), 0, n_pool*sizeof(int32_t));
+            } else if (t->type == GGML_TYPE_I32) {
+                continue;
+            } else {
+                init_tensor_uniform(t);
+            }
+        }
+    }
+};
+
 // GGML_OP_TOP_K_MASK
 struct test_top_k_mask : public test_case {
     const ggml_type type;
@@ -14439,6 +14508,29 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         }
     }
 
+    // the same kernel with gate + up + GLU fused (and a bias), K = 512 / 2048
+    for (ggml_type type_a : {GGML_TYPE_IQ2_XXS, GGML_TYPE_IQ2_XS, GGML_TYPE_IQ2_S, GGML_TYPE_IQ3_XXS, GGML_TYPE_IQ3_S, GGML_TYPE_IQ1_M,
+                             GGML_TYPE_Q4_K, GGML_TYPE_Q6_K, GGML_TYPE_IQ4_XS}) {
+        for (int64_t k : {512, 2048}) {
+            for (bool bias : {false, true}) {
+                test_cases.emplace_back(new test_mul_mat_fusion(type_a, GGML_GLU_OP_SWIGLU, 1, 200, k, true, 32, 8, true, bias));
+            }
+        }
+        test_cases.emplace_back(new test_mul_mat_fusion(type_a, GGML_GLU_OP_SWIGLU, 1, 512, 2048, true, 256, 8, true));
+    }
+    // single-token expert kernel with 16/32 lanes per row (mmvq.cu mul_mat_vec_q_ids_sub): K = 512 / 1024, odd row counts
+    for (ggml_type type_a : {GGML_TYPE_IQ2_XXS, GGML_TYPE_IQ2_XS, GGML_TYPE_IQ2_S, GGML_TYPE_IQ3_XXS, GGML_TYPE_IQ3_S, GGML_TYPE_IQ1_S,
+                             GGML_TYPE_IQ1_M, GGML_TYPE_IQ4_XS, GGML_TYPE_IQ4_NL, GGML_TYPE_Q2_K, GGML_TYPE_Q3_K, GGML_TYPE_Q4_K, GGML_TYPE_Q5_K,
+                             GGML_TYPE_Q6_K, GGML_TYPE_Q4_0, GGML_TYPE_Q4_1, GGML_TYPE_Q5_0, GGML_TYPE_Q5_1, GGML_TYPE_Q8_0}) {
+        for (int64_t k : {256, 512, 1024}) {
+            for (int64_t m : {2048, 200}) {
+                for (bool b : {false, true}) {
+                    test_cases.emplace_back(new test_mul_mat_id(type_a, GGML_TYPE_F32, 32, 8, b, m, 1, k));
+                }
+            }
+        }
+    }
+
     // gpt-oss issue with Vulkan mmq_id
     test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_MXFP4, GGML_TYPE_F32, 32, 2, false, 2880, 32, 2880));
     // more than 256 experts (hoisted row-id path): 512 as in Qwen3.8-Flash-Next,
@@ -15958,6 +16050,12 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
             test_cases.emplace_back(new test_lightning_indexer(128, 64, kv, 32, 4, 1, type_K));
         }
     }
+    for (ggml_type type_K : { GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_BF16, GGML_TYPE_Q8_0, GGML_TYPE_Q4_0 }) {
+        for (int64_t nb : { 1, 3, 7, 8 }) {
+            test_cases.emplace_back(new test_lightning_indexer_gather(4, 1024, 200, nb, type_K));
+            test_cases.emplace_back(new test_lightning_indexer_gather(4, 9000, 2049, nb, type_K));
+        }
+    }
 
     return test_cases;
 }
@@ -15968,6 +16066,10 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
 // Test cases for performance evaluation: should be representative of real-world use cases
 static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
     std::vector<std::unique_ptr<test_case>> test_cases;
+    // qwen4exp QSA decode at 32k: all pooled keys gathered + scored (GGML_CUDA_LI_GATHER=0: the gather kernel runs)
+    for (ggml_type type_K : { GGML_TYPE_F32, GGML_TYPE_F16 }) {
+        test_cases.emplace_back(new test_lightning_indexer_gather(4, 33024, 8256, 1, type_K));
+    }
 
     test_cases.emplace_back(new test_timestep_embedding());
     test_cases.emplace_back(new test_timestep_embedding(GGML_TYPE_F32, {32769, 1, 1, 1}, 4096, 10000));
@@ -16344,6 +16446,16 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
         for (int bs : {1, 2, 3, 4, 8}) {
             test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q4_K, GGML_TYPE_F32, m, bs, 4096, {1, 1}, {1, 1}));
         }
+    }
+
+    // qwen4-35b-a3b decode: 256 experts of 512, top 8; low-bit expert types (down: K = 512)
+    for (ggml_type type_a : {GGML_TYPE_IQ1_M, GGML_TYPE_IQ2_XXS, GGML_TYPE_IQ2_XS, GGML_TYPE_IQ2_S, GGML_TYPE_IQ3_XXS, GGML_TYPE_IQ3_S, GGML_TYPE_Q4_K,
+                             GGML_TYPE_Q2_K, GGML_TYPE_Q3_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K, GGML_TYPE_IQ4_XS, GGML_TYPE_Q4_0, GGML_TYPE_Q8_0}) {
+        test_cases.emplace_back(new test_mul_mat_id(type_a, GGML_TYPE_F32, 256, 8, false, 2048, 1, 512));
+        // with ids, m = tokens and n = rows: gate+up+SwiGLU, 512 rows, K = 2048, input broadcast to the 8 experts
+        test_cases.emplace_back(new test_mul_mat_fusion(type_a, GGML_GLU_OP_SWIGLU, 1, 512, 2048, true, 256, 8, true));
+        test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32, 2048, 1, 512, {1, 1}, {1, 1}));
+        test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32, 4096, 1, 2048, {1, 1}, {1, 1}));
     }
 
     // qwen3-30b-a3b

@@ -783,7 +783,10 @@ int ggml_cuda_gdn_conv2_fuse(ggml_backend_cuda_context & ctx, ggml_cgraph * cgra
     }
     const int64_t nt = T - (GCF_DCONV - 1);
     constexpr int HD = 128;
-    if (C % HD != 0 || nt < 1 || nt > 16) GC2_FAIL();
+    // GGML_CUDA_GDN_CONV2_MAX=N (test switch, default 16): largest token count; a prompt ubatch otherwise transposes its columns
+    // for ssm_conv, which transposes them back (16k prompt: ~90 ms). One block per head and token: the grid's y limit is 65535
+    static const int64_t nt_max = getenv("GGML_CUDA_GDN_CONV2_MAX") ? std::min<int64_t>(65535, atoll(getenv("GGML_CUDA_GDN_CONV2_MAX"))) : 16;
+    if (C % HD != 0 || nt < 1 || nt > nt_max) GC2_FAIL();
     const int n = cgraph->n_nodes;
     const ggml_tensor * silu = nullptr, * rn[2] = {}, * sc[2] = {};
     int stage = 0, last = -1;

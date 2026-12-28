@@ -883,6 +883,10 @@ class llm_graph_result;
 
 // layer-major prompt processing (LLAMA_LAYER_MAJOR, plans/layer-major-prefill.md): the values one ubatch carries from a layer
 // window's graph to the next window's graph (residual streams, the latest top-k, ...), as host copies
+// layer-major carries: F16 or F32 (llama-graph.cpp), and their VRAM budget in MiB
+bool   llama_lm_carry_f16();
+size_t llama_lm_carry_vram_mib();
+
 struct llm_graph_carry {
     struct item {
         ggml_type type = GGML_TYPE_F32;
@@ -891,11 +895,13 @@ struct llm_graph_carry {
         size_t    size = 0;
         ggml_backend_buffer_t buf = nullptr;
         std::vector<uint8_t>  vec;
+        ggml_backend_buffer_t dbuf = nullptr;   // LLAMA_LM_CARRY_VRAM_MIB: the carry kept in VRAM (dt describes it), else host
+        ggml_tensor           dt   = {};
 
         item() = default;
         item(const item &) = delete;
         item & operator=(const item &) = delete;
-        ~item() { if (buf) { ggml_backend_buffer_free(buf); } }
+        ~item() { if (buf) { ggml_backend_buffer_free(buf); } if (dbuf) { ggml_backend_buffer_free(dbuf); } }
     };
     std::map<std::string, item>    items;   // tensors: outputs of the previous window, inputs of the next
     std::map<std::string, int64_t> scalars; // build-time values
@@ -1313,7 +1319,7 @@ struct llm_graph_context {
     mutable ggml_tensor * moe_pidx = nullptr; // build_moe_ffn: 0..n_expert_used-1 (I32), the hot passes' pair index (host masks)
     mutable const llm_moe_split * moe_split_cur = nullptr; // build_moe_ffn: the pass being built of a split layer
     // build_moe_ffn: GPU work of the model (e.g. the shared expert, built but not yet expanded) to queue after the cached
-    // experts and before the join with the CPU experts, so it runs while the CPU computes (LLAMA_SHEXP_PREJOIN)
+    // experts and before the join with the CPU experts, so it runs while the CPU computes (default on; LLAMA_SHEXP_PREJOIN=0 turns it off)
     mutable std::vector<ggml_tensor *> moe_pre_join;
 
     // do mat_mul_id, while optionally apply lora and the weight scale
@@ -1423,6 +1429,10 @@ struct llm_graph_context {
        const llm_moe_hot * hot = nullptr) const;
 
     // the slots of the selected experts in the MoE cache, nullptr if the experts of the layer are not read from the cache
+    // the expert cache's backend for layer il, as one of this graph's scheduler backends: an MTP draft context that shares
+    // the target's cache (LLAMA_MTP_SHARE_CACHE) has its own backend objects for the same devices
+    ggml_backend_t cache_be(int32_t il) const;
+
     ggml_tensor * build_moe_cache_slots(
              ggml_tensor * selected_experts,
              ggml_tensor * up_exps,

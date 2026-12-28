@@ -270,6 +270,37 @@ struct server_batch {
     }
 };
 
+// LLAMA_SRV_KEEP_SAMPLER=1 (set by tandem-server on small cards): a slot goes on with its sampler while the requests' sampling settings stay the same
+static bool server_keep_sampler() {
+    static const bool on = getenv("LLAMA_SRV_KEEP_SAMPLER") && atoi(getenv("LLAMA_SRV_KEEP_SAMPLER")) != 0;
+    return on;
+}
+
+// a sampler made from a serves a task with settings b after common_sampler_reset: equal settings, no state the reset leaves (grammar,
+// reasoning budget), and no fixed seed unless greedy (the reset does not restart every random generator)
+static bool server_sampler_reusable(const common_params_sampling & a, const common_params_sampling & b) {
+    const auto plain = [](const common_params_sampling & p) {
+        return p.grammar.grammar.empty() && p.grammar_triggers.empty() && p.json_schema.empty() &&
+            p.reasoning_budget_tokens < 0 && !p.reasoning_control && (p.temp <= 0.0f || p.seed == LLAMA_DEFAULT_SEED);
+    };
+    const auto bias_eq = [](const std::vector<llama_logit_bias> & x, const std::vector<llama_logit_bias> & y) {
+        return x.size() == y.size() && std::equal(x.begin(), x.end(), y.begin(), [](const auto & u, const auto & v) {
+            return u.token == v.token && u.bias == v.bias; });
+    };
+    return plain(a) && plain(b) &&
+        a.seed == b.seed && a.n_prev == b.n_prev && a.n_probs == b.n_probs && a.min_keep == b.min_keep && a.top_k == b.top_k &&
+        a.top_p == b.top_p && a.min_p == b.min_p && a.xtc_probability == b.xtc_probability && a.xtc_threshold == b.xtc_threshold &&
+        a.typ_p == b.typ_p && a.temp == b.temp && a.dynatemp_range == b.dynatemp_range && a.dynatemp_exponent == b.dynatemp_exponent &&
+        a.penalty_last_n == b.penalty_last_n && a.penalty_repeat == b.penalty_repeat && a.penalty_freq == b.penalty_freq &&
+        a.penalty_present == b.penalty_present && a.dry_multiplier == b.dry_multiplier && a.dry_base == b.dry_base &&
+        a.dry_allowed_length == b.dry_allowed_length && a.dry_penalty_last_n == b.dry_penalty_last_n &&
+        a.adaptive_target == b.adaptive_target && a.adaptive_decay == b.adaptive_decay && a.mirostat == b.mirostat &&
+        a.top_n_sigma == b.top_n_sigma && a.mirostat_tau == b.mirostat_tau && a.mirostat_eta == b.mirostat_eta &&
+        a.ignore_eos == b.ignore_eos && a.no_perf == b.no_perf && a.timing_per_token == b.timing_per_token &&
+        a.backend_sampling == b.backend_sampling && a.samplers == b.samplers && a.dry_sequence_breakers == b.dry_sequence_breakers &&
+        a.preserved_tokens == b.preserved_tokens && bias_eq(a.logit_bias, b.logit_bias) && bias_eq(a.logit_bias_eog, b.logit_bias_eog);
+}
+
 struct server_slot {
     int id;
 
@@ -411,6 +442,8 @@ struct server_slot {
     json json_schema;
 
     common_sampler_ptr smpl;
+    common_params_sampling smpl_params;   // what smpl was made from (LLAMA_SRV_KEEP_SAMPLER)
+    bool smpl_backend = false;            // smpl is attached to the context (backend sampling)
 
     llama_token sampled; // in speculative mode, this is the last accepted token
 
@@ -471,7 +504,10 @@ struct server_slot {
 
         n_predict_max = -1;
 
-        llama_set_sampler(ctx_tgt, id, nullptr);
+        // LLAMA_SRV_KEEP_SAMPLER: the backend sampler stays attached until the next task shows whether it can go on with it
+        if (!server_keep_sampler()) {
+            llama_set_sampler(ctx_tgt, id, nullptr);
+        }
 
         // clear alora start
         alora_invocation_start = -1;
@@ -2272,8 +2308,18 @@ private:
 
         // initialize samplers
         if (task.need_sampling()) {
+            // same settings as the slot's last task: its sampler goes on (reset), so the context keeps its graphs; a new one makes it
+            // reserve again and drop every graph and recorded CUDA graph (~13 ms per batch size after each request, 2026-12-23)
+            const bool keep_smpl = server_keep_sampler() && slot.smpl && server_sampler_reusable(slot.smpl_params, task.params.sampling);
             try {
-                slot.smpl.reset(common_sampler_init(model_tgt, task.params.sampling));
+                if (keep_smpl) {
+                    common_sampler_reset(slot.smpl.get());
+                } else {
+                    llama_set_sampler(ctx_tgt, slot.id, nullptr);   // before the old sampler is freed
+                    slot.smpl_backend = false;
+                    slot.smpl.reset(common_sampler_init(model_tgt, task.params.sampling));
+                    slot.smpl_params = task.params.sampling;
+                }
             } catch (std::exception & e) {
                 std::string err_msg = std::string("Failed to initialize samplers: ") + e.what();
                 send_error(task, err_msg, ERROR_TYPE_INVALID_REQUEST);
@@ -2292,9 +2338,12 @@ private:
 
             // TODO: tmp until backend sampling is fully implemented
             if (use_backend_sampling) {
-                llama_set_sampler(ctx_tgt, slot.id, common_sampler_get(slot.smpl.get()));
+                if (!keep_smpl || !slot.smpl_backend) {
+                    slot.smpl_backend = llama_set_sampler(ctx_tgt, slot.id, common_sampler_get(slot.smpl.get()));
+                }
             } else {
                 llama_set_sampler(ctx_tgt, slot.id, nullptr);
+                slot.smpl_backend = false;
             }
 
             SLT_TRC(slot, "sampler chain: %s\n", common_sampler_print(slot.smpl.get()).c_str());
@@ -2307,6 +2356,8 @@ private:
                 slot.spec_synth_rng.seed(seed);
             }
         } else {
+            llama_set_sampler(ctx_tgt, slot.id, nullptr);
+            slot.smpl_backend = false;
             slot.smpl.reset();
         }
 

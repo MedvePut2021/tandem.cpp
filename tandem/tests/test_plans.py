@@ -10,6 +10,8 @@ PROFILES = {
     "5955wx-256": dict(gpu="RTX 6000 Ada", vram_gib=48, cores=16, ram_gib=256, pcie_gen=4),
     "laptop-3050": dict(gpu="RTX 3050 Laptop", vram_gib=4, cores=12, ram_gib=32, pcie_gen=4),
     "pc-16": dict(gpu="RTX 4090", vram_gib=24, cores=6, ram_gib=16, pcie_gen=4),
+    "laptop-3060-6": dict(gpu="RTX 3060 Laptop", vram_gib=5.8, cores=6, ram_gib=24, pcie_gen=4),
+    "pc-8": dict(gpu="RTX 3070", vram_gib=7.8, cores=6, ram_gib=32, pcie_gen=4),
 }
 
 def plan(model, prof, extra=(), full=False):
@@ -123,7 +125,9 @@ class T(unittest.TestCase):
             def poll(self): return None
         orig = (tr.start_server, tr.wait_ready, tr.measure, tr.stop_group, tr.CACHE_DIR)
         cur = {}
-        def start(argv, env, log): cur["n"] = int(argv[argv.index("--spec-draft-n-max") + 1]); tried.append(cur["n"]); return P()
+        def start(argv, env, log):
+            cur["n"] = int(argv[argv.index("--spec-draft-n-max") + 1]) if "--spec-draft-n-max" in argv else 0   # 0 = no drafts
+            tried.append(cur["n"]); return P()
         tr.start_server, tr.wait_ready, tr.stop_group = start, (lambda p, port, timeout=0: True), (lambda p: None)
         tr.measure = lambda port, n=200: speeds[cur["n"]]
         tr.CACHE_DIR = "/tmp/tandem-test-cache"
@@ -134,14 +138,25 @@ class T(unittest.TestCase):
         return res, tried
 
     def test_calibration_n_minus_1_only_with_flag(self):
-        speeds = {2: 100, 3: 95, 4: 90}      # rule n=3 (24 GB card): n+1 loses, n-1 wins by > 2%
+        speeds = {0: 50, 2: 100, 3: 95, 4: 90}      # rule n=3 (24 GB card): n+1 loses, n-1 wins by > 2%
         res, tried = self._calib(speeds, calibrate=False)
-        self.assertEqual(tried, [3, 4]); self.assertEqual(res["draft_n"], 3)
+        self.assertEqual(tried, [3, 0, 4]); self.assertEqual(res["draft_n"], 3)
         res, tried = self._calib(speeds, calibrate=True)
-        self.assertEqual(tried, [3, 4, 2]); self.assertEqual(res["draft_n"], 2)
+        self.assertEqual(tried, [3, 0, 4, 2]); self.assertEqual(res["draft_n"], 2)
     def test_calibration_climbs(self):
-        res, tried = self._calib({3: 100, 4: 105, 5: 112}, calibrate=False)
-        self.assertEqual(tried, [3, 4, 5]); self.assertEqual(res["draft_n"], 5)
+        res, tried = self._calib({0: 50, 3: 100, 4: 105, 5: 112}, calibrate=False)
+        self.assertEqual(tried, [3, 0, 4, 5]); self.assertEqual(res["draft_n"], 5)
+    def test_calibration_off_wins(self):   # no drafts is always tried (Qwen4 6 GB at 64k: 37 with the head, 85 without)
+        res, tried = self._calib({0: 85, 3: 37, 4: 30}, calibrate=False)
+        self.assertEqual(tried, [3, 0, 4]); self.assertEqual(res["draft_n"], 0)
+        a = tr.parse_args(["--model", "gpt-oss-120b", "--dry-run", "--fake-hw", json.dumps(PROFILES["i9-4090-128"]), "--fake-build", "new"])
+        hw, m = tr.make_plan(a); s = " ".join(tr.choose_flags(hw, m, a, res).args)
+        self.assertNotIn("-md ", s); self.assertNotIn("eagle3", s)
+        for prof in ("i5-5070ti-32",):   # Qwen4 calibrates too (fixed 3 before), in both server modes
+            s, _, p = plan("qwen4", prof, full=True); self.assertEqual(p.draft_n, 3)
+            hw2, m2 = tr.make_plan(tr.parse_args(["--model", "qwen4", "--dry-run", "--server-bin", "/x/tandem-server", "--fake-hw", json.dumps(PROFILES[prof])]))
+            pt = tr.choose_flags(hw2, m2, tr.parse_args(["--model", "qwen4", "--dry-run", "--server-bin", "/x/tandem-server", "--fake-hw", json.dumps(PROFILES[prof])]), {"draft_n": 0, "date": "x"})
+            st = " ".join(pt.args); self.assertIn("--spec-type none", st); self.assertNotIn("-md ", st)
     # the GGUF's own MTP layer (Qwen4): used when its weights are the updated ones or unknown; the head when outdated or absent
     def _gguf(self, d, name, nextn, enorm):
         import struct
@@ -198,7 +213,7 @@ class T(unittest.TestCase):
                     self.assertNotIn("-md ", s, fp)
         finally:
             tr.gguf_mtp_fp = real
-    def test_qwen4_mtp_layer_laptop_off(self):   # under 6 GB no drafts by default (the GGUF's layer included); --draft gguf asks for it
+    def test_qwen4_mtp_layer_laptop_off(self):   # under 8 GB no drafts by default (the GGUF's layer included); --draft gguf asks for it
         real = tr.gguf_mtp_fp
         try:
             tr.gguf_mtp_fp = lambda p: (1, tr.REGISTRY["qwen4-35b"]["mtp_fp_current"])
@@ -209,5 +224,13 @@ class T(unittest.TestCase):
             self.assertNotIn("-md ", s)
         finally:
             tr.gguf_mtp_fp = real
+
+    def test_qwen4_draft_6gb(self):   # 6 GB (a laptop reporting 5.8 GiB): head + calibration decides; 4 GB: no head
+        s, _, p = plan("qwen4", "laptop-3060-6", full=True)
+        self.assertIn("draft-mtp", s); self.assertEqual(p.draft_n, 3); self.assertNotIn("-c 8192", s)
+        s, _ = plan("qwen4", "laptop-3050")
+        self.assertNotIn("draft-mtp", s)
+        s, _ = plan("qwen4", "pc-8")
+        self.assertIn("draft-mtp", s)
 
 if __name__ == "__main__": unittest.main()

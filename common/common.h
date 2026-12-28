@@ -1135,6 +1135,8 @@ struct common_batch {
     std::vector<token> tokens; // mirror of the entries, tokens[i] describes batch index i
     llama_batch_ext_ptr batch;
 
+    bool state_ref = false; // the state rows given to set_embd_state() stay valid until the decode: the batch points at them
+
     int32_t n_pos = 1; // positions per embedding entry, GGML_MROPE_SECTIONS for MROPE/IMROPE
 
     common_batch() = default;

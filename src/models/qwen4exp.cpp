@@ -1370,9 +1370,10 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_ffn(ggml_tensor * cur, co
         return cur;
     }
 
-    // LLAMA_SHEXP_PREJOIN=1: the shared expert is built first and queued by build_moe_ffn after the cached experts and before
-    // the join with the CPU experts (it needs only the layer input), so it overlaps the CPU's work instead of following it
-    static const bool prejoin = getenv("LLAMA_SHEXP_PREJOIN") != nullptr && atoi(getenv("LLAMA_SHEXP_PREJOIN")) != 0;
+    // the shared expert is built first and queued by build_moe_ffn after the cached experts and before the join with the
+    // CPU experts (it needs only the layer input), so it overlaps the CPU's work instead of following it: 6 GB card,
+    // Qwen4-35B no draft, tg 77.0 -> 79.0 tok/s; neutral on the 5090 with MTP (NOTES 2026-12-20). LLAMA_SHEXP_PREJOIN=0: off
+    static const bool prejoin = getenv("LLAMA_SHEXP_PREJOIN") == nullptr || atoi(getenv("LLAMA_SHEXP_PREJOIN")) != 0;
     ggml_tensor * ffn_shexp_pre = nullptr, * shared_gate_pre = nullptr;
     if (prejoin && model.layers[il].ffn_up_shexp != nullptr) {
         ffn_shexp_pre = build_ffn(cur,
@@ -1537,12 +1538,15 @@ void llama_ple_prefetch(const struct llama_model * model, const llama_token * wi
     st.cv.notify_one();
 }
 
-// Direct table reads (Linux): prompt ubatches (>= LLAMA_PLE_DIRECT_MIN tokens, default 1024) read their n-gram table rows
+// Direct table reads (Linux): prompt ubatches (>= LLAMA_PLE_DIRECT_MIN tokens, default 512) read their n-gram table rows
 // straight from the file (O_DIRECT, 32 reader threads) into a staging input that the gather reads, instead of faulting them in
 // through the page cache. Helps when RAM is too small to keep the table's rows in use cached: 16 GB card + 16 GB RAM, Qwen4-35B,
 // the table's pages pushed the rest of the working set out, 16k first token mean 12.4 -> 8.7 s. Slower when RAM is enough
 // (32 GB: 3.4 -> 4.2 s), so it is on only when little RAM is left (see qwen4exp_ple_direct_get). Exact: identical greedy
-// answers either way. Decode keeps the mmap. LLAMA_PLE_DIRECT: unset = auto, 0 = off, 1 = on, N > 1 = on with N readers.
+// answers either way. Decode keeps the mmap.
+// The minimum is at most half the ubatch size: layer-major prompts are split evenly (15740 tokens: 984 each, not 1024), and with
+// 1024 they went through the page cache; at the RAM cap that burst made the kernel swap out ~1.3 GB, a one-off 4-17 s (2026-12-25).
+// LLAMA_PLE_DIRECT: unset = auto, 0 = off, 1 = on, N > 1 = on with N readers.
 struct qwen4exp_ple_direct {
     bool ok = false;
     int fd = -1, n_thr = 32;
@@ -1550,7 +1554,7 @@ struct qwen4exp_ple_direct {
     size_t nb1 = 0, rb = 0;
 };
 static int qwen4exp_ple_direct_min() {
-    static const int m = getenv("LLAMA_PLE_DIRECT_MIN") ? std::max(1, atoi(getenv("LLAMA_PLE_DIRECT_MIN"))) : 1024;   // 64: +30 ms on short prompts (2026-12-15)
+    static const int m = getenv("LLAMA_PLE_DIRECT_MIN") ? std::max(1, atoi(getenv("LLAMA_PLE_DIRECT_MIN"))) : 512;    // 64: +30 ms on short prompts (2026-12-15)
     return m;
 }
 static bool qwen4exp_ple_direct_on() {
@@ -1936,13 +1940,32 @@ ggml_tensor * llama_model_qwen4exp::graph::build_ple(
 
     ggml_tensor * w = model.layers[il].ple_conv1d;
 
-    ggml_tensor * padded2 = ggml_reshape_3d(ctx0, padded, padded->ne[0], 1, hc_dim * n_seqs);
-    ggml_tensor * kshape = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, kern, 1);
-    ggml_tensor * im = ggml_im2col(ctx0, kshape, padded2, 1, 0, 0, 0, dil, 0, false, GGML_TYPE_F32);
-    ggml_tensor * x = ggml_reshape_4d(ctx0, im, kern, n_seq_tokens, hc_dim, n_seqs);
-    ggml_tensor * y = ggml_mul_mat(ctx0, w, x);
-    y = ggml_cont(ctx0, ggml_permute(ctx0, y, 2, 1, 0, 3));
-    ggml_tensor * conv_out = ggml_reshape_3d(ctx0, y, hc_dim, n_seq_tokens, n_seqs);
+    // LLAMA_PLE_CONV_SUM (default 1; 0: im2col + matmul): prompt ubatches add the shifted copies up directly: im2col writes kern floats per
+    // element one by one and the matmul runs in F16 (16k prompt on the 5070 Ti: ~11.5 ms per 2048-token ubatch)
+    static const bool conv_sum = !getenv("LLAMA_PLE_CONV_SUM") || atoi(getenv("LLAMA_PLE_CONV_SUM")) != 0;
+    ggml_tensor * conv_out = nullptr;
+    if (conv_sum && n_seq_tokens >= 64) {
+        // [hc_dim, hist + n_seq_tokens, n_seqs]: the replay graph builds the columns this way round and then transposes them
+        ggml_tensor * cols = padded->op == GGML_OP_CONT && padded->src[0]->op == GGML_OP_TRANSPOSE ?
+            padded->src[0]->src[0] : ggml_cont(ctx0, ggml_transpose(ctx0, padded));
+        GGML_ASSERT(cols->ne[0] == hc_dim && cols->ne[1] == hist + n_seq_tokens && cols->ne[2] == n_seqs);
+        ggml_tensor * wf = ggml_reshape_2d(ctx0, w->type == GGML_TYPE_F32 ? w : ggml_cast(ctx0, w, GGML_TYPE_F32), kern, hc_dim);
+        wf = ggml_cont(ctx0, ggml_transpose(ctx0, wf)); // [hc_dim, kern]
+        for (int64_t k = 0; k < kern; ++k) {
+            ggml_tensor * xk = ggml_view_3d(ctx0, cols, hc_dim, n_seq_tokens, n_seqs, cols->nb[1], cols->nb[2], k*dil*cols->nb[1]);
+            ggml_tensor * wk = ggml_view_1d(ctx0, wf, hc_dim, k*wf->nb[1]);
+            ggml_tensor * tk = ggml_mul(ctx0, xk, wk);
+            conv_out = conv_out ? ggml_add(ctx0, conv_out, tk) : tk;
+        }
+    } else {
+        ggml_tensor * padded2 = ggml_reshape_3d(ctx0, padded, padded->ne[0], 1, hc_dim * n_seqs);
+        ggml_tensor * kshape = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, kern, 1);
+        ggml_tensor * im = ggml_im2col(ctx0, kshape, padded2, 1, 0, 0, 0, dil, 0, false, GGML_TYPE_F32);
+        ggml_tensor * x = ggml_reshape_4d(ctx0, im, kern, n_seq_tokens, hc_dim, n_seqs);
+        ggml_tensor * y = ggml_mul_mat(ctx0, w, x);
+        y = ggml_cont(ctx0, ggml_permute(ctx0, y, 2, 1, 0, 3));
+        conv_out = ggml_reshape_3d(ctx0, y, hc_dim, n_seq_tokens, n_seqs);
+    }
 
     conv_out = ggml_silu(ctx0, conv_out);
     conv_out = ggml_reshape_3d(ctx0, conv_out, n_embd, hc, n_tokens);

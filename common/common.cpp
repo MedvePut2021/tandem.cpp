@@ -2508,7 +2508,7 @@ llama_batch_ext * common_batch::get_sub_batch(int32_t off, int32_t n) {
             llama_batch_ext_set_output_logits(res, idx, true);
         }
         if (t.state.data) {
-            llama_batch_ext_set_embd_state(res, idx, t.state); // contexts without a state input ignore it
+            (state_ref ? llama_batch_ext_set_embd_state_ref : llama_batch_ext_set_embd_state)(res, idx, t.state); // contexts without a state input ignore it
         }
         if (t.state_row >= 0 && !llama_batch_ext_set_embd_state_row(res, idx, t.state_row)) {
             GGML_ABORT("%s: failed to set the state row of the entry at index %d\n", __func__, i);

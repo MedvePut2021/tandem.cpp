@@ -69,6 +69,11 @@ struct llama_context {
     // LLAMA_MTP_CHAIN, see llama_mtp_chain_*
     bool mtp_chain_enabled() const;
     void mtp_chain_begin(llama_token token, const float * h);
+    void mtp_pass_hold(bool hold); // see llama_mtp_pass_hold
+    void mtp_pass_ub_restore(uint32_t ub_small);
+    void mtp_pass_stream_free();
+    bool     mtp_hold    = false;
+    uint32_t mtp_held_ub = 0;      // held: the small ubatch to go back to
     void mtp_chain_record(int32_t step);
     void mtp_chain_end(llama_token * out, int32_t n);
 
@@ -260,7 +265,7 @@ private:
 
     // Make sure enough space is available for outputs.
     // Returns max number of outputs for which space was reserved.
-    uint32_t output_reserve(int32_t n_outputs);
+    uint32_t output_reserve(int32_t n_outputs, uint32_t n_tokens = 0); // n_tokens: the batch's, for the rows kept per token
 
     void output_reorder();
 
@@ -366,6 +371,10 @@ private:
 
     llama_memory_ptr memory;
     llama_moe_cache_ptr moe_cache;
+    // LLAMA_MTP_SHARE_CACHE=1: an MTP draft context runs its experts through this context's cache (the target's)
+    llama_context * moe_cache_src = nullptr;
+    llama_moe_cache * mc = nullptr;
+    uint64_t moe_gate_seen = 0;   // the MoE cache gate changes this context's graphs have seen // the cache this context runs through: its own, or moe_cache_src's
     std::map<ggml_backend_dev_t, size_t> moe_cache_dev_budget; // auto size with several GPUs: each GPU's share of the cache
     llama_moe_chunks_ptr moe_chunks; // LLAMA_MOE_CHUNKS
 
@@ -438,6 +447,7 @@ private:
     // tokens (0: n_ubatch) while the cache holds the lendable slots; a batch of more tokens borrows them
     uint32_t reserve_ub = 0;
     uint32_t flex_ub    = 0;   // the small reserve's ubatch, 0: no slot lending
+    size_t   flex_growth = 0;  // the compute buffers' growth from flex_ub to n_ubatch
     size_t   ovl_staging = 0;  // LLAMA_MOE_OVERLAP: bytes of one staging buffer (part of the lent bytes), 0: off
     // LLAMA_MOE_STREAM: prompt batches stream every expert of each layer into VRAM one layer ahead (sched_copy_experts)
     struct stream_layer { std::vector<std::pair<const ggml_tensor *, size_t>> tensors; }; // host expert tensors, offsets
@@ -458,6 +468,7 @@ private:
         std::vector<int32_t> ids_data;
         std::vector<bool>    used;
         std::vector<int32_t> ids_chunk; // the ids of an expert range (llama_moe_chunks)
+        std::vector<int32_t> tail_ids;  // a prompt tail ubatch's ids (LLAMA_MOE_REFILL_TAIL)
         // one gather kernel per range (LLAMA_MOE_GATHER, ggml_backend_cuda_gather_copy): the copies collected, the device
         // addresses of host memory the GPU reads in place (per host tensor, and per GiB of other host memory: the arena)
         std::vector<void *>       g_dst;
@@ -518,6 +529,7 @@ private:
             s_cv.wait(lk, [this] { return s_issued >= s_pushed; });
         }
         size_t n_stream = 0, stream_bytes = 0;
+        bool   s_map  = false;      // stream_mapped_ok: the experts come from the file mapping (page cache), through the bounce ring
         bool   s_read = false;      // stream_reads_ok: each streamed layer's missing experts read from the SSD first
         double s_read_us = 0.0;     // worker time in those reads
         double ovl_t_cb = 0.0, ovl_t_ids = 0.0, ovl_t_copy = 0.0;   // host us: in the callback, reading ids, issuing copies
@@ -670,6 +682,7 @@ private:
     int32_t           lm_il1   = -1;
     llm_graph_carry * lm_carry = nullptr;
     bool              lm_skip_apply = false;
+    int32_t           lm_tail_ub    = -1;    // layer-major: the ubatch being computed when it is one of the prompt's last two, else -1 (LLAMA_MOE_REFILL_TAIL)
 
     // returns 1 when the batch is not eligible (nothing done), else the decode() result
     void stream_bounce(size_t n_jobs, const std::function<void(size_t, const ggml_tensor *&, int64_t &, int64_t &, char *&)> & job,

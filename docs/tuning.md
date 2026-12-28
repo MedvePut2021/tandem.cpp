@@ -20,7 +20,7 @@ equivalent llama-server command without starting anything. `TANDEM_NO_DEFAULTS=1
 | `--spec-type draft-mtp`, `--spec-draft-sampling probabilistic`, `-bs`, `-ot '^token_embd\.weight=<GPU>'`, `LLAMA_MTP_DRAFT_VOCAB=100000` | the draft is an MTP head for this model (same architecture, no layers of its own) |
 | `--spec-draft-n-max 3` or `4` | 4 with a card over 24 GB and more than 10 cores, else 3 (Qwen4-35B: always 3) |
 | `LLAMA_MOE_DRAFT_CUT=auto`, `LLAMA_MOE_VRAM_FREQ=auto` | Qwen4-35B with its MTP head |
-| no MTP head, unless you give `-md` (then `-otd _exps=CPU`, `LLAMA_MTP_DRAFT_VOCAB=32000`) | Qwen4-35B on a card under 6 GB |
+| no MTP head, unless you give `-md` (under 5.5 GiB then `-otd _exps=CPU`, `LLAMA_MTP_DRAFT_VOCAB=32000`) | Qwen4-35B on a card under 5.5 GiB, or under 7.5 GiB with `-c` above 32768 |
 | `--spec-type draft-eagle3` | the draft is an EAGLE3 draft for this model, and the CPU has 10+ cores or you gave `-md` |
 
 Without `-md` it looks for one draft GGUF next to the model, then in `MTP/` and `../MTP/`; with several in one folder it asks you

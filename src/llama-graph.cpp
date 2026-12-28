@@ -1844,7 +1844,11 @@ public:
         GGML_UNUSED(ubatch);
         if (t->buffer) {
             GGML_ASSERT(src->size == ggml_nbytes(t));
-            ggml_backend_tensor_set(t, src->data, 0, src->size);
+            if (src->dbuf) {
+                ggml_backend_tensor_copy(const_cast<ggml_tensor *>(&src->dt), t);
+            } else {
+                ggml_backend_tensor_set(t, src->data, 0, src->size);
+            }
         }
     }
     ggml_tensor * t;
@@ -1861,14 +1865,54 @@ ggml_tensor * llm_graph_context::carry_in(const char * name) const {
     }
     const auto & c = it->second;
     ggml_tensor * t = ggml_new_tensor_4d(ctx0, c.type, c.ne[0], c.ne[1], c.ne[2], c.ne[3]);
+    if (c.dbuf) {
+        // kept in VRAM (LLAMA_LM_CARRY_VRAM_MIB): the tensor is the carry's device memory, as a weight is (no input, no copy;
+        // as an input the scheduler placed it in host memory and the carry crossed the link twice)
+        ggml_set_name(t, (std::string("carry_dev.") + name).c_str());
+        t->buffer = c.dbuf;
+        t->data   = c.dt.data;
+        return t->type == GGML_TYPE_F16 ? ggml_cast(ctx0, t, GGML_TYPE_F32) : t;
+    }
     ggml_set_input(t);
     ggml_set_name(t, (std::string("carry_in.") + name).c_str());
     res->add_input(std::make_unique<llm_graph_input_carry>(t, &c));
-    return t;
+    return t->type == GGML_TYPE_F16 ? ggml_cast(ctx0, t, GGML_TYPE_F32) : t;
+}
+
+// layer-major carries (the hidden states a prompt's tokens keep between layer windows) stored as F16: half the memory, rounded
+// once per layer (the compute stays F32; not bit-exact: Qwen4 IQ3_XXS 6 GB, KLD 0.014 vs F32 = any reorder, PPL +0.12% +- 0.27%).
+// Default (auto): only when the carries are kept in VRAM lent from the expert cache (LLAMA_LM_CARRY_VRAM_MIB > 0, small cards:
+// Qwen4 32k prompt 1.1 -> 0.55 GB lent, tg512 +3.5%, pp the same, 2026-12-21). LLAMA_LM_CARRY_F16=0 / 1 forces F32 / F16
+bool llama_lm_carry_f16() {
+    static const bool on = [] {
+        if (const char * e = getenv("LLAMA_LM_CARRY_F16")) {
+            return atoi(e) != 0;
+        }
+        const char * lm = getenv("LLAMA_LAYER_MAJOR");
+        const char * cv = getenv("LLAMA_LM_CARRY_VRAM_MIB");
+        return lm && atoi(lm) > 0 && cv && atoi(cv) > 0;
+    }();
+    return on;
+}
+
+// the VRAM budget of the carries in MiB (LLAMA_LM_CARRY_VRAM_MIB, sized for F32 carries): halved when the default (auto) chose F16;
+// a forced LLAMA_LM_CARRY_F16=1 takes the variable as given
+size_t llama_lm_carry_vram_mib() {
+    static const size_t mib = [] {
+        const char * cv = getenv("LLAMA_LM_CARRY_VRAM_MIB");
+        const size_t m = cv ? (size_t) std::max(0, atoi(cv)) : 0;
+        const bool forced = getenv("LLAMA_LM_CARRY_F16") != nullptr;
+        return llama_lm_carry_f16() && !forced ? (m + 1)/2 : m;
+    }();
+    return mib;
 }
 
 void llm_graph_context::carry_out(const char * name, ggml_tensor * t) const {
     GGML_ASSERT(t != nullptr);
+    static const bool c16 = llama_lm_carry_f16();
+    if (c16 && t->type == GGML_TYPE_F32) {
+        t = ggml_cast(ctx0, t, GGML_TYPE_F16);
+    }
     if (!ggml_is_contiguous(t)) {
         t = ggml_cont(ctx0, t);
     }
@@ -2771,8 +2815,8 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
                 ggml_tensor * ids_h  = ggml_cast(ctx0, ggml_reshape_2d(ctx0, rows_of(t_rng_h), n_expert_used, n_tokens), GGML_TYPE_I32);
                 if (moe_pidx == nullptr || moe_pidx->ne[0] != n_expert_used) {
                     moe_pidx = ggml_cast(ctx0, ggml_arange(ctx0, 0.0f, (float) n_expert_used, 1.0f), GGML_TYPE_I32);
-                    ggml_backend_sched_set_tensor_backend(sched, moe_pidx->src[0], moe_cache->backend(hot->il_cache));
-                    ggml_backend_sched_set_tensor_backend(sched, moe_pidx, moe_cache->backend(hot->il_cache));
+                    ggml_backend_sched_set_tensor_backend(sched, moe_pidx->src[0], cache_be(hot->il_cache));
+                    ggml_backend_sched_set_tensor_backend(sched, moe_pidx, cache_be(hot->il_cache));
                     cb(moe_pidx, "ffn_moe_pidx", il);
                 }
                 // read back by the lookups, read by no node: an output keeps the allocator from reusing it before that
@@ -2883,7 +2927,11 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
         }
     }
     const bool hyb_dec = hyb_shape && moe_cache->hybrid_enabled() && n_tokens <= 8;
-    const bool hyb_pf  = hyb_shape && split == nullptr && moe_cache->prefill_enabled(n_tokens) && ggml_is_contiguous(weights);
+    // no prefill share in a layer-streamed batch (more than moe_chunks->max_tokens tokens, LLAMA_MOE_STREAM_MIN below the share's
+    // 1024-token limit): the share's CPU part and the staged layer did not combine (2026-12-23: llama-perplexity, 16 GB card,
+    // LLAMA_MOE_STREAM_MIN=512 with 1024-token ubatches: PPL nan and 79 s per pass)
+    const bool streamed = moe_chunks && moe_chunks->max_tokens > 0 && n_tokens > moe_chunks->max_tokens;
+    const bool hyb_pf  = hyb_shape && split == nullptr && !streamed && moe_cache->prefill_enabled(n_tokens) && ggml_is_contiguous(weights);
     if (hyb_dec || hyb_pf) {
         bool rotated = false;
         for (ggml_tensor * w : { up_exps, gate_exps, down_exps, gate_up_exps }) {
@@ -2977,7 +3025,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
             fx = ggml_add(ctx0, ggml_sub(ctx0, sf, ggml_mul(ctx0, split->excl, sf)), ggml_mul(ctx0, split->excl, zr));
         }
         slots = ggml_cast(ctx0, fx, GGML_TYPE_I32);
-        ggml_backend_sched_set_tensor_backend(sched, slots, moe_cache->backend(split->il_cache));
+        ggml_backend_sched_set_tensor_backend(sched, slots, cache_be(split->il_cache));
         cb(slots, "ffn_moe_slots_split", il);
     }
     if (moe_cache && split != nullptr && split->il_cache != il && n_tokens <= 8) {
@@ -3260,12 +3308,12 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
     if (hyb_out != nullptr) {
         // the experts computed by the CPU, added after the cached experts are queued
         moe_out = moe_cache->hybrid_add(ctx0, il_c, moe_out);
-        ggml_backend_sched_set_tensor_backend(sched, moe_out, moe_cache->backend(il_c));
+        ggml_backend_sched_set_tensor_backend(sched, moe_out, cache_be(il_c));
         cb(moe_out, "ffn_moe_out_hybrid", il);
         if (split != nullptr && split->hyb_il2 >= 0) {
             // single split: the cold pass's CPU output too
             moe_out = moe_cache->hybrid_add(ctx0, split->hyb_il2, moe_out);
-            ggml_backend_sched_set_tensor_backend(sched, moe_out, moe_cache->backend(split->hyb_il2));
+            ggml_backend_sched_set_tensor_backend(sched, moe_out, cache_be(split->hyb_il2));
             cb(moe_out, "ffn_moe_out_hybrid_cold", il);
         }
     }
@@ -3274,7 +3322,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
     if (hyb_out != nullptr && hyb_x != nullptr && hyb_act == llama_moe_cache::ACT_SWIGLU && gate_exps && up_exps && !gate_up_exps && !weight_before_ffn) {
         if (const int K = split ? 0 : moe_cache->late_k(il, n_tokens); K > 0) {
             ggml_tensor * xb = moe_cache->late_barrier(ctx0, il, hyb_x);
-            ggml_backend_sched_set_tensor_backend(sched, xb, moe_cache->backend(il));
+            ggml_backend_sched_set_tensor_backend(sched, xb, cache_be(il));
             xb = ggml_reshape_3d(ctx0, xb, n_embd, 1, n_tokens);
             ggml_tensor * ls = moe_cache->late_slots(ctx0, il, n_tokens);
             ggml_tensor * lg = build_lora_mm_id(gate_exps, xb, ls, ls);
@@ -3287,19 +3335,37 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
                 acc = ggml_add(ctx0, acc, ggml_view_2d(ctx0, ld, n_embd, n_tokens, ld->nb[2], k*ld->nb[1]));
             }
             moe_out = ggml_add(ctx0, moe_out, acc);
-            ggml_backend_sched_set_tensor_backend(sched, moe_out, moe_cache->backend(il));
+            ggml_backend_sched_set_tensor_backend(sched, moe_out, cache_be(il));
             cb(moe_out, "ffn_moe_out_late", il);
         }
     }
     if (pf_out != nullptr) {
         moe_out = moe_cache->prefill_add(ctx0, il, moe_out);
-        ggml_backend_sched_set_tensor_backend(sched, moe_out, moe_cache->backend(il));
+        ggml_backend_sched_set_tensor_backend(sched, moe_out, cache_be(il));
         cb(moe_out, "ffn_moe_out_prefill", il);
     }
 
     cb(moe_out, "ffn_moe_out", il);
 
     return moe_out;
+}
+
+ggml_backend_t llm_graph_context::cache_be(int32_t il) const {
+    ggml_backend_t b = moe_cache->backend(il);
+    const int n = ggml_backend_sched_get_n_backends(sched);
+    for (int i = 0; i < n; ++i) {
+        if (ggml_backend_sched_get_backend(sched, i) == b) {
+            return b;
+        }
+    }
+    ggml_backend_dev_t dev = ggml_backend_get_device(b);
+    for (int i = 0; i < n; ++i) {
+        ggml_backend_t o = ggml_backend_sched_get_backend(sched, i);
+        if (ggml_backend_get_device(o) == dev) {
+            return o;
+        }
+    }
+    GGML_ABORT("expert cache backend %s not in this context's scheduler", ggml_backend_name(b));
 }
 
 ggml_tensor * llm_graph_context::build_moe_cache_slots(
@@ -3338,7 +3404,7 @@ ggml_tensor * llm_graph_context::build_moe_cache_slots(
         ggml_set_output(sid);
         moe_cache->shadow_register_ids(il, sid);
         ggml_tensor * slots = ggml_get_rows(ctx0, smd, sid);
-        ggml_backend_sched_set_tensor_backend(sched, slots, moe_cache->backend(il));
+        ggml_backend_sched_set_tensor_backend(sched, slots, cache_be(il));
         cb(slots, "ffn_moe_slots", il);
         ggml_build_forward_expand(gf, slots);
         return ggml_reshape_2d(ctx0, slots, selected_experts->ne[0], selected_experts->ne[1]);
@@ -3352,7 +3418,7 @@ ggml_tensor * llm_graph_context::build_moe_cache_slots(
         moe_cache->fetch_register_ids(il, sid);
         res->moe_hyb_regs.push_back({ il, nullptr, nullptr, 0, 0.0f, nullptr, nullptr, sid });
         ggml_tensor * slots = ggml_get_rows(ctx0, fm, sid);
-        ggml_backend_sched_set_tensor_backend(sched, slots, moe_cache->backend(il));
+        ggml_backend_sched_set_tensor_backend(sched, slots, cache_be(il));
         cb(slots, "ffn_moe_slots", il);
         ggml_build_forward_expand(gf, slots);
         return ggml_reshape_2d(ctx0, slots, selected_experts->ne[0], selected_experts->ne[1]);
@@ -3361,8 +3427,8 @@ ggml_tensor * llm_graph_context::build_moe_cache_slots(
     // doorbell mode: a device op hands the selected experts to the cache's host thread and returns their slots, no split
     if (ggml_tensor * db = moe_cache->doorbell_slots(ctx0, il, ids, hyb_x,
             hyb_w ? ggml_reshape_1d(ctx0, hyb_w, ggml_nelements(hyb_w)) : nullptr, selected_experts->ne[1], selected_experts->ne[0])) {
-        if (ggml_backend_supports_op(moe_cache->backend(il), db)) {
-            ggml_backend_sched_set_tensor_backend(sched, db, moe_cache->backend(il));
+        if (ggml_backend_supports_op(cache_be(il), db)) {
+            ggml_backend_sched_set_tensor_backend(sched, db, cache_be(il));
             ggml_tensor * slots = ggml_view_1d(ctx0, db, ggml_nelements(ids), 0);
             cb(slots, "ffn_moe_slots", il);
             ggml_build_forward_expand(gf, slots);
@@ -3373,10 +3439,10 @@ ggml_tensor * llm_graph_context::build_moe_cache_slots(
     // the slot map is a host weight, so the scheduler starts a new split here and copies it with the copy callback
     // the callback reads the selected experts, uploads the missing ones and updates the slot map
     ggml_tensor * slots = ggml_get_rows(ctx0, slot_map, ids); // [1, n_expert_used*n_tokens]
-    if (!ggml_backend_supports_op(moe_cache->backend(il), slots)) {
+    if (!ggml_backend_supports_op(cache_be(il), slots)) {
         return nullptr;
     }
-    ggml_backend_sched_set_tensor_backend(sched, slots, moe_cache->backend(il));
+    ggml_backend_sched_set_tensor_backend(sched, slots, cache_be(il));
     cb(slots, "ffn_moe_slots", il);
 
     // add the lookup now: the transform of a Hadamard-folded expert reads host weights and would start its split first

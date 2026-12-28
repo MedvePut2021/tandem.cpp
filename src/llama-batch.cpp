@@ -179,7 +179,12 @@ bool llama_batch_allocr::init(
     }
 
     if (has_state) {
-        state_vec = batch_inp.state;
+        // llama-moe: no copy, the batch outlives the decode that splits it
+        state_ptr.resize(n_tok);
+        for (int32_t i = 0; i < n_tok; ++i) {
+            const auto & t = batch_inp.tokens[i];
+            state_ptr[i] = t.state_ref ? t.state_ref : batch_inp.state.data() + t.state_off;
+        }
     }
 
     if (has_row) {
@@ -396,7 +401,7 @@ bool llama_batch_allocr::init(
             /*.n_pos        =*/ n_pos_per_embd,
             /*.token        =*/ batch.token,
             /*.embd         =*/ batch.embd,
-            /*.embd_state   =*/ state_vec.empty() ? nullptr : state_vec.data(),
+            /*.embd_state   =*/ state_ptr.empty() ? nullptr : const_cast<float *>(state_ptr[0]),
             /*.embd_row     =*/ embd_row_vec.empty() ? nullptr : embd_row_vec.data(),
             /*.pos          =*/ batch.pos,
             /*.n_seq_id     =*/ batch.n_seq_id,
@@ -942,7 +947,7 @@ void llama_batch_allocr::clear() {
     token_vec   .clear();
     embd_vec    .clear();
     is_embd_vec .clear();
-    state_vec   .clear();
+    state_ptr   .clear();
     embd_row_vec.clear();
     state_row_vec.clear();
     seq_id_data .clear();
@@ -990,17 +995,17 @@ llama_ubatch llama_batch_allocr::ubatch_add(const std::vector<int32_t> & idxs, u
     const bool mixed     = mixed_batch && n_embd_rows > 0 && n_embd_rows < n_tokens;
     const bool use_token = batch.token && !(mixed_batch && n_embd_rows == n_tokens);
     const bool use_embd  = batch.embd  && !(mixed_batch && n_embd_rows == 0);
-    const bool has_state = !state_vec.empty();
+    const bool has_state = !state_ptr.empty();
     const bool has_row   = !embd_row_vec.empty();
     const bool has_srow  = !state_row_vec.empty();
 
     const int64_t n_embd_all  = use_embd  ? (int64_t) n_tokens*n_embd       : 0;
     // llama-moe: a ubatch of consecutive batch rows points at the batch's state rows instead of copying them (MTP prompt
-    // catch-up: ~10 KB a token into fresh per-ubatch vectors, ~100 ms per 8192 tokens in page faults on pcbox1); state_vec
-    // lives until the next init/clear, past the decode that uses the ubatch
+    // catch-up: ~10 KB a token into fresh per-ubatch vectors, ~100 ms per 8192 tokens in page faults on pcbox1); the rows (in
+    // the llama_batch_ext, or the caller's) outlive the decode that uses the ubatch
     bool state_contig = has_state;
     for (size_t i = 1; state_contig && i < idxs.size(); ++i) {
-        state_contig = idxs[i] == idxs[0] + (int32_t) i;
+        state_contig = state_ptr[idxs[i]] == state_ptr[idxs[0]] + i*n_embd_state;
     }
     const int64_t n_state_all = has_state && !state_contig ? (int64_t) n_tokens*n_embd_state : 0;
     const int64_t n_pos_all   =             (int64_t) n_tokens*n_pos_per_embd;
@@ -1040,7 +1045,7 @@ llama_ubatch llama_batch_allocr::ubatch_add(const std::vector<int32_t> & idxs, u
         }
 
         if (has_state && !state_contig) {
-            memcpy(udata->embd_state.data() + i*n_embd_state, state_vec.data() + (int64_t) idxs[i]*n_embd_state, n_embd_state*sizeof(float));
+            memcpy(udata->embd_state.data() + i*n_embd_state, state_ptr[idxs[i]], n_embd_state*sizeof(float));
         }
 
         if (has_row) {
@@ -1101,7 +1106,7 @@ llama_ubatch llama_batch_allocr::ubatch_add(const std::vector<int32_t> & idxs, u
 
         /*.token        =*/ use_token ? udata->token.data() : nullptr,
         /*.embd         =*/ use_embd  ? udata->embd.data()  : nullptr,
-        /*.embd_state   =*/ !has_state ? nullptr : state_contig ? state_vec.data() + (int64_t) idxs[0]*n_embd_state : udata->embd_state.data(),
+        /*.embd_state   =*/ !has_state ? nullptr : state_contig ? const_cast<float *>(state_ptr[idxs[0]]) : udata->embd_state.data(),
         /*.embd_row     =*/ has_row   ? udata->embd_row.data()   : nullptr,
         /*.pos          =*/ udata->pos.data(),
         /*.n_seq_id     =*/ udata->n_seq_id.data(),
@@ -1415,7 +1420,7 @@ bool llama_batch_ext::set_token_embd(int32_t idx, llama_embd embd_in) {
     return true;
 }
 
-bool llama_batch_ext::set_token_state(int32_t idx, llama_embd state_in) {
+bool llama_batch_ext::set_token_state(int32_t idx, llama_embd state_in, bool ref) {
     if (idx < 0 || idx >= (int32_t) tokens.size()) {
         return false;
     }
@@ -1441,6 +1446,10 @@ bool llama_batch_ext::set_token_state(int32_t idx, llama_embd state_in) {
     }
 
     t.has_state = true;
+    if (ref) {
+        t.state_ref = state_in.data;
+        return true;
+    }
     t.state_off = state.size();
     state.insert(state.end(), state_in.data, state_in.data + n_total);
 
@@ -1599,6 +1608,10 @@ bool llama_batch_ext_set_embd_token(llama_batch_ext * batch, int32_t idx, llama_
 
 bool llama_batch_ext_set_embd_state(llama_batch_ext * batch, int32_t idx, llama_embd embd) {
     return batch->set_token_state(idx, embd);
+}
+
+bool llama_batch_ext_set_embd_state_ref(llama_batch_ext * batch, int32_t idx, llama_embd embd) {
+    return batch->set_token_state(idx, embd, true);
 }
 
 bool llama_batch_ext_set_embd_state_row(llama_batch_ext * batch, int32_t idx, int32_t row) {

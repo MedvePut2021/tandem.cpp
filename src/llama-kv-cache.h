@@ -7,6 +7,7 @@
 
 #include <unordered_map>
 #include <vector>
+#include <functional>
 
 struct llama_cparams;
 struct llama_hparams;
@@ -16,6 +17,15 @@ struct llama_context;
 //
 // llama_kv_cache
 //
+
+// LLAMA_KV_ONDEMAND: frees at least the given bytes of VRAM for a KV cache's new pages (set by the context that owns the expert
+// cache: llama_moe_cache::vram_give); returns the bytes freed
+std::function<size_t(size_t)> & llama_kv_vram_give();
+// LLAMA_KV_ONDEMAND: the KV cache unmapped the given bytes; the expert cache may grow back within them
+std::function<size_t(size_t)> & llama_kv_vram_take();
+// LLAMA_KV_ONDEMAND: map every on-demand KV cache's pages for n_tokens more cells now (before a prompt's slot lending, while the
+// expert cache can still give the VRAM)
+void llama_kv_od_prepare(uint32_t n_tokens);
 
 class llama_kv_cache : public llama_memory_i {
 public:
@@ -118,7 +128,7 @@ public:
         // lightning indexer keys are rotated with the indexer RoPE parameters
                        bool   is_indexer = false);
 
-    ~llama_kv_cache() = default;
+    ~llama_kv_cache();
 
     //
     // llama_memory_i
@@ -332,6 +342,25 @@ private:
 
     // ggml contexts for the KV cache along with the allocated backend buffers:
     llama_memory_bufs ctxs_bufs;
+
+    // LLAMA_KV_ONDEMAND (prototype): the buffer is a VMM reservation, each tensor at a chunk-aligned offset; only the cells the
+    // conversation reaches are mapped (od_ensure at apply_ubatch), the pages coming from the expert cache (llama_kv_vram_give)
+    struct od_tensor { ggml_tensor * t; size_t off; size_t full; size_t mapped; };
+    ggml_backend_buffer_t od_buf = nullptr;   // owned by ctxs_bufs
+    std::vector<od_tensor> od_t;
+    size_t   od_chunk = 0;
+    uint32_t od_cells = 0;
+    size_t (*od_remap)(ggml_backend_buffer_t, size_t, size_t, bool) = nullptr;
+    bool od_alloc(ggml_context * ctx, ggml_backend_buffer_type_t buft);
+    void od_ensure(uint32_t n_cells);
+public:
+    void od_prepare(uint32_t n_tokens);   // od_ensure for the used cells + n_tokens
+private:
+    void od_trim(uint32_t n_cells);
+    uint32_t od_last_used = 0, od_peak_cur = 0, od_peak_prev = 0;
+    bool     od_in_start = false;   // the last ubatch applied started at position 0
+    bool     od_trim_due = false;   // a request started: trim at its first decode step   // request peaks: the trim keeps the larger of the last two
+    void od_zero_mapped();
 
     // the current index from where we start searching for a free slot in the ring buffer of KV cells (see find_slot())
     // note: this is not part of the KV state and it's only used to speed-up the find_slot() method

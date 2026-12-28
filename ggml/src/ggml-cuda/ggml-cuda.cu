@@ -1,3 +1,9 @@
+#if defined(__linux__)
+#include <features.h>
+#if defined(__GLIBC__)
+#include <execinfo.h>
+#endif
+#endif
 #include <unordered_map>
 #include <unordered_set>
 #include "ggml-cuda.h"
@@ -106,6 +112,9 @@ static inline bool lc_big_graph_for_lap(const ggml_cgraph * g) { return g->n_nod
 #include <vector>
 
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+#if defined(__linux__)
+#include <sys/mman.h>
+#endif
 #include "ggml-backend-dl.h"
 #include <nvml.h>
 #endif // !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
@@ -1523,6 +1532,12 @@ static void ggml_backend_cuda_vmm_buffer_free_buffer(ggml_backend_buffer_t buffe
     delete ctx;
 }
 
+// compute capability of a buffer type's device, 100*major + 10*minor (610: Pascal, 700: Volta); an AMD value on HIP builds
+static int ggml_backend_cuda_buft_cc(ggml_backend_buffer_type_t buft) {
+    return buft != nullptr && ggml_backend_buft_is_cuda(buft) ?
+        ggml_cuda_info().devices[((ggml_backend_cuda_buffer_type_context *) buft->context)->device].cc : 0;
+}
+
 // the chunk size of the VMM buffers of buft's device (a multiple of the granularity, ~32 MiB), 0: no VMM
 static size_t ggml_backend_cuda_vmm_chunk(ggml_backend_buffer_type_t buft) {
 #if defined(GGML_USE_VMM)
@@ -2076,7 +2091,95 @@ static bool ggml_backend_buft_is_cuda_host(ggml_backend_buffer_type_t buft) {
     return buft->iface.get_name == ggml_backend_cuda_host_buffer_type_name;
 }
 
+#if defined(__linux__) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+#define GGML_CUDA_HOST_ANON 1
+#endif
+
+#ifdef GGML_CUDA_HOST_ANON
+// Large pinned host buffers as private anonymous memory registered with CUDA. cudaMallocHost returns a shared mapping
+// (/dev/zero) of 4 KiB pages, and the kernel's memory compaction does not see that such pages are pinned: once free memory is
+// fragmented, kcompactd unmaps and fails to migrate them over and over (400k pages/s, 1M TLB shootdowns/s, all cores
+// interrupted for seconds; seen on Linux 6.8 with 20 GiB of experts in 64 GB of RAM). It skips pinned private pages, and those
+// can be huge pages. GGML_CUDA_HOST_ANON=0: always cudaMallocHost
+static std::mutex g_cuda_host_anon_mu;
+static std::unordered_map<void *, size_t> g_cuda_host_anon;
+
+static void * ggml_cuda_host_anon_malloc(size_t size) {
+    static const bool on = getenv("GGML_CUDA_HOST_ANON") == nullptr || atoi(getenv("GGML_CUDA_HOST_ANON")) != 0;
+    if (!on || size < ((size_t) 256 << 20)) {
+        return nullptr;
+    }
+    const size_t huge = (size_t) 2 << 20;
+    const size_t n = (size + huge - 1) & ~(huge - 1);
+    // 2 MiB aligned: map one huge page more and give the ends back
+    char * raw = (char *) mmap(nullptr, n + huge, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (raw == MAP_FAILED) {
+        return nullptr;
+    }
+    char * p = (char *) (((uintptr_t) raw + huge - 1) & ~(uintptr_t) (huge - 1));
+    if (p > raw) {
+        munmap(raw, p - raw);
+    }
+    if (raw + huge > p) {
+        munmap(p + n, raw + huge - p);
+    }
+    // huge pages only with room to spare: their faults reclaim and compact when memory is short
+    size_t avail = 0;
+    if (FILE * f = fopen("/proc/meminfo", "r")) {
+        char line[128];
+        unsigned long long kb;
+        while (fgets(line, sizeof(line), f)) {
+            if (sscanf(line, "MemAvailable: %llu kB", &kb) == 1) {
+                avail = (size_t) kb*1024;
+                break;
+            }
+        }
+        fclose(f);
+    }
+    if (avail >= n + ((size_t) 8 << 30)) {
+        madvise(p, n, MADV_HUGEPAGE);
+    }
+    void * dev = nullptr;
+    if (cudaHostRegister(p, n, cudaHostRegisterPortable | cudaHostRegisterMapped) != cudaSuccess) {
+        (void)cudaGetLastError();
+        munmap(p, n);
+        return nullptr;
+    }
+    // the buffer's users may pass host addresses to the device, as with cudaMallocHost: both must be the same
+    if (cudaHostGetDevicePointer(&dev, p, 0) != cudaSuccess || dev != p) {
+        (void)cudaGetLastError();
+        cudaHostUnregister(p);
+        munmap(p, n);
+        return nullptr;
+    }
+    std::lock_guard<std::mutex> lock(g_cuda_host_anon_mu);
+    g_cuda_host_anon[p] = n;
+    return p;
+}
+
+static bool ggml_cuda_host_anon_free(void * p) {
+    size_t n = 0;
+    {
+        std::lock_guard<std::mutex> lock(g_cuda_host_anon_mu);
+        const auto it = g_cuda_host_anon.find(p);
+        if (it == g_cuda_host_anon.end()) {
+            return false;
+        }
+        n = it->second;
+        g_cuda_host_anon.erase(it);
+    }
+    CUDA_CHECK(cudaHostUnregister(p));
+    munmap(p, n);
+    return true;
+}
+#endif
+
 static void ggml_backend_cuda_host_buffer_free_buffer(ggml_backend_buffer_t buffer) {
+#ifdef GGML_CUDA_HOST_ANON
+    if (ggml_cuda_host_anon_free(buffer->context)) {
+        return;
+    }
+#endif
     CUDA_CHECK(cudaFreeHost(buffer->context));
 }
 
@@ -2084,6 +2187,12 @@ static void * ggml_cuda_host_malloc(size_t size) {
     if (ggml_cuda_pinned_memory_disabled()) {
         return nullptr;
     }
+
+#ifdef GGML_CUDA_HOST_ANON
+    if (void * p = ggml_cuda_host_anon_malloc(size)) {
+        return p;
+    }
+#endif
 
     void * ptr = nullptr;
     cudaError_t err = cudaMallocHost((void **) &ptr, size);
@@ -2100,6 +2209,15 @@ static void * ggml_cuda_host_malloc(size_t size) {
 
 static ggml_backend_buffer_t ggml_backend_cuda_host_buffer_type_alloc_buffer(ggml_backend_buffer_type_t buft, size_t size) {
     void * ptr = ggml_cuda_host_malloc(size);
+    // GGML_CUDA_HOST_DEBUG=1: pinned allocations of 16 MiB and more, with their callers
+    static const bool host_dbg = getenv("GGML_CUDA_HOST_DEBUG") != nullptr;
+    if (host_dbg && size >= ((size_t) 16 << 20)) {
+        fprintf(stderr, "lc-host-alloc %zu MiB\n", size >> 20);
+#if defined(__linux__) && defined(__GLIBC__)
+        void * bt[12];
+        backtrace_symbols_fd(bt, backtrace(bt, 12), 2);
+#endif
+    }
 
     if (ptr == nullptr) {
         // fallback to cpu buffer
@@ -3049,10 +3167,14 @@ static void ggml_cuda_op_host_add(ggml_backend_cuda_context & ctx, ggml_tensor *
 // the host's answer, then copies it (the slots of ids and the upload list) to the device in one parallel read. Kernel 2 (many
 // blocks): the uploads, read from pinned host memory by the SMs (16-byte loads where aligned). The block's addresses are kernel
 // arguments: every read of host memory is a PCIe round trip
+// miss split: the constant fields of ggml_moe_db as a kernel argument (the reads of the block are PCIe round trips)
+struct moe_db_split { int n, first, nb; uint64_t src[4], dst[4], esz[4]; };
+static constexpr int MOE_DB_SPLIT_IDS = 128;
 static __global__ void k_moe_doorbell(volatile ggml_moe_db * vdb, int32_t * h_ids, float * h_x, float * h_w, const volatile uint32_t * h_ans,
         const int32_t * ids, const float * x, const float * w, const int n_ids, const int n_x, const int n_tok, const int n_used,
         const int slots_cap, const int max_fill, const int n_ans, const int late_k, int32_t * dst,
-        int32_t * h_pred, const int32_t * pred, const int pred_k, const int n_pred) {
+        int32_t * h_pred, const int32_t * pred, const int pred_k, const int n_pred,
+        const int dp_arg, const uint64_t dp_map_arg, const int32_t dp_zero_arg, const moe_db_split sp) {
     const int tid = threadIdx.x;
     for (int i = tid; i < n_ids; i += blockDim.x) {
         h_ids[i] = ids[i];
@@ -3088,19 +3210,83 @@ static __global__ void k_moe_doorbell(volatile ggml_moe_db * vdb, int32_t * h_id
     __shared__ uint64_t dp_map;
     __shared__ int32_t  dp_zero;
     if (tid == 0) {
-        dp      = vdb->dp_on && x != nullptr;
-        dp_map  = vdb->dp_map;
-        dp_zero = (int32_t) vdb->dp_zero;
+        // dp_arg >= 0: the device plan's fields came as arguments (set once at the cache's start; GGML_CUDA_MOE_DP_ARGS=0: read
+        // them here). Each read of the pinned control block is a PCIe round trip (3 in a row: ~3 x 2-5 us on a x4 link)
+        if (dp_arg >= 0) {
+            dp      = dp_arg && x != nullptr;
+            dp_map  = dp_map_arg;
+            dp_zero = dp_zero_arg;
+        } else {
+            dp      = vdb->dp_on && x != nullptr;
+            dp_map  = vdb->dp_map;
+            dp_zero = (int32_t) vdb->dp_zero;
+        }
     }
     __syncthreads();
     if (dp) {
         const volatile int32_t * map = (const volatile int32_t *) (uintptr_t) dp_map;
         volatile uint32_t * ans = (volatile uint32_t *) h_ans;
-        for (int i = tid; i < n_ids; i += blockDim.x) {
-            const int32_t s = map[ids[i]];
-            const int32_t v = s >= 0 ? s : dp_zero;
-            dst[i] = v;
-            ans[i] = (uint32_t) v;
+        if (sp.n > 0 && n_ids <= MOE_DB_SPLIT_IDS) {
+            // the missed experts (distinct, in the order of ids); every ceil(1/share)-th or so goes to a spare slot
+            __shared__ int32_t sid[MOE_DB_SPLIT_IDS], ssl[MOE_DB_SPLIT_IDS];
+            __shared__ uint8_t sfirst[MOE_DB_SPLIT_IDS];
+            __shared__ float share;
+            if (tid < n_ids) {
+                sid[tid] = ids[tid];
+                ssl[tid] = map[ids[tid]];
+            } else if (tid == n_ids) {
+                share = vdb->sp_share;   // beside the map's reads, not after them
+            }
+            __syncthreads();
+            if (tid < n_ids) {
+                bool f = ssl[tid] < 0;
+                for (int j = 0; j < tid && f; ++j) {
+                    f = sid[j] != sid[tid];
+                }
+                sfirst[tid] = f;
+            }
+            __syncthreads();
+            if (tid == 0) {
+                int m = 0;
+                for (int i = 0; i < n_ids; ++i) {
+                    m += sfirst[i];
+                }
+                int g = (int) (m*share + 0.5f);
+                g = g < sp.n ? g : sp.n;
+                uint32_t * scratch = (uint32_t *) (dst + ((n_ids + 1) & ~1));
+                ggml_moe_db_fill * fill = (ggml_moe_db_fill *) (scratch + 2);
+                int k = 0;
+                for (int i = 0; i < n_ids && k < g; ++i) {
+                    if (sfirst[i]) {
+                        const int32_t s = sp.first + k++;
+                        for (int j = i; j < n_ids; ++j) {
+                            if (ssl[j] < 0 && sid[j] == sid[i]) {
+                                ssl[j] = s;
+                            }
+                        }
+                        for (int b = 0; b < sp.nb; ++b) {
+                            fill->src = sp.src[b] + (uint64_t) sid[i]*sp.esz[b];
+                            fill->dst = sp.dst[b] + (uint64_t) s*sp.esz[b];
+                            fill->n   = sp.esz[b];
+                            ++fill;
+                        }
+                    }
+                }
+                scratch[0] = (uint32_t) (k*sp.nb);
+            }
+            __syncthreads();
+            if (tid < n_ids) {
+                const int32_t v = ssl[tid] >= 0 ? ssl[tid] : dp_zero;
+                dst[tid] = v;
+                ans[tid] = (uint32_t) v;
+            }
+        } else {
+            for (int i = tid; i < n_ids; i += blockDim.x) {
+                const int32_t s = map[ids[i]];
+                const int32_t v = s >= 0 ? s : dp_zero;
+                dst[i] = v;
+                ans[i] = (uint32_t) v;
+            }
         }
     }
     __threadfence_system();
@@ -3117,9 +3303,11 @@ static __global__ void k_moe_doorbell(volatile ggml_moe_db * vdb, int32_t * h_id
             __threadfence_system();
             vdb->req = r;
             __threadfence_system();
-            // no uploads in this mode: an empty upload list for k_moe_db_upload
-            uint32_t * scratch = (uint32_t *) (dst + ((n_ids + 1) & ~1));
-            scratch[0] = 0;
+            // no uploads in this mode (but the miss split's): an empty upload list for k_moe_db_upload
+            if (!(sp.n > 0 && n_ids <= MOE_DB_SPLIT_IDS)) {
+                uint32_t * scratch = (uint32_t *) (dst + ((n_ids + 1) & ~1));
+                scratch[0] = 0;
+            }
         }
         return;
     }
@@ -3191,6 +3379,7 @@ static __global__ void k_moe_db_upload(const uint32_t * scratch) {
     }
 }
 
+static void * ggml_backend_cuda_host_ptr_device(const void * p);
 static void ggml_cuda_op_moe_doorbell(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     uint64_t p;
     memcpy(&p, dst->op_params, sizeof(p));
@@ -3208,11 +3397,27 @@ static void ggml_cuda_op_moe_doorbell(ggml_backend_cuda_context & ctx, ggml_tens
     const int late_k = dst->op_params[3] ? (int) db->pad[0] : 0;
     const int max_fill = (int) db->max_fill;
     const int n_ans = (int) db->slots_cap + (late_k > 0 ? 4 + 12*max_fill + 16*late_k : 2 + 6*max_fill);
+    static const bool dp_args = !getenv("GGML_CUDA_MOE_DP_ARGS") || atoi(getenv("GGML_CUDA_MOE_DP_ARGS")) != 0;
+    moe_db_split sp = {};
+    if (db->dp_on && x != nullptr && late_k == 0 && n_ids < 256) {
+        sp.n = (int) db->sp_n; sp.first = (int) db->sp_first; sp.nb = (int) db->sp_nb;
+        for (int b = 0; b < sp.nb; ++b) {
+            sp.src[b] = (uint64_t) (uintptr_t) ggml_backend_cuda_host_ptr_device((const void *) (uintptr_t) db->sp_src[b]);
+            sp.dst[b] = db->sp_dst[b];
+            sp.esz[b] = db->sp_esz[b];
+        }
+    }
     k_moe_doorbell<<<1, 256, 0, stream>>>(db, (int32_t *) (base + db->ids_off), (float *) (base + db->x_off), (float *) (base + db->w_off),
         (const uint32_t *) (base + db->ans_off), (const int32_t *) ids->data, x ? (const float *) x->data : nullptr,
         w ? (const float *) w->data : nullptr, n_ids, x ? (int) ggml_nelements(x) : 0, n_ids/n_used, n_used, db->slots_cap, max_fill, n_ans, late_k, d,
         db->pad[1] ? (int32_t *) (base + db->pad[1]) : nullptr, pr ? (const int32_t *) pr->data : nullptr,
-        pr ? (int) pr->ne[0] : 0, pr ? (int) ggml_nelements(pr) : 0);
+        pr ? (int) pr->ne[0] : 0, pr ? (int) ggml_nelements(pr) : 0,
+        dp_args ? (int) (db->dp_on != 0) : -1, dp_args ? (uint64_t) db->dp_map : 0, dp_args ? (int32_t) db->dp_zero : 0, sp);
+    if (dp_args && db->dp_on && x != nullptr && late_k == 0 && sp.n == 0) {
+        // device plan: no uploads in the window (the swaps copy on their own stream), the upload kernel would only read an empty list
+        CUDA_CHECK(cudaGetLastError());
+        return;
+    }
     static const int n_blocks = [] {
         const char * s = getenv("GGML_CUDA_MOE_DB_BLOCKS");
         return s ? std::max(1, atoi(s)) : 256;
@@ -4402,6 +4607,76 @@ static void ggml_cuda_graph_launch_chunk(ggml_backend_cuda_context * cuda_ctx, g
 }
 #endif // USE_CUDA_GRAPH
 
+// tandem.cpp: a GET_ROWS whose only use, through one reshape, is the K of a LIGHTNING_INDEXER a few nodes later (qwen4exp
+// QSA gathers every pooled key of the context from the idx cache each token: ~8 MB and 35 us per attention layer at 32k on
+// a 5060 Ti) is not run; the indexer reads the rows in place through the ids (lightning-indexer.cu), same values.
+// Only for the vector kernel (4 heads, < 8 tokens, one stream). GGML_CUDA_LI_GATHER=0 turns it off.
+static bool ggml_cuda_li_gather_defer(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int i) {
+    static const bool enabled = getenv("GGML_CUDA_LI_GATHER") == nullptr || atoi(getenv("GGML_CUDA_LI_GATHER")) != 0;
+    const ggml_tensor * gr = cgraph->nodes[i];
+    if (!enabled || gr->op != GGML_OP_GET_ROWS) {
+        return false;
+    }
+    const ggml_tensor * src = gr->src[0];
+    const ggml_tensor * ids = gr->src[1];
+    if (ids->type != GGML_TYPE_I32 || !ggml_is_contiguous(ids) || ggml_nrows(ids) != 1 || gr->type != GGML_TYPE_F32 ||
+        src->ne[0] != 128 || src->ne[2] != 1 || src->ne[3] != 1 || src->nb[0] != ggml_type_size(src->type) ||
+        (gr->flags & GGML_TENSOR_FLAG_OUTPUT) || ggml_node_get_use_count(cgraph, i) != 1) {
+        return false;
+    }
+    switch (src->type) {
+        case GGML_TYPE_F32: case GGML_TYPE_F16: case GGML_TYPE_BF16:
+            if (src->nb[1] % 16 != 0 || ((uintptr_t) src->data) % 16 != 0) {
+                return false;
+            }
+            break;
+        case GGML_TYPE_Q8_0: case GGML_TYPE_Q5_1: case GGML_TYPE_Q5_0: case GGML_TYPE_Q4_1: case GGML_TYPE_Q4_0:
+            break;
+        default:
+            return false;
+    }
+    const ggml_tensor * base = src;
+    while (base->view_src) {
+        base = base->view_src;
+    }
+    int jr = -1;
+    for (int j = i + 1; j < cgraph->n_nodes && j <= i + 16; ++j) {
+        const ggml_tensor * n = cgraph->nodes[j];
+        if (jr < 0 && n->op == GGML_OP_RESHAPE && n->src[0] == gr) {
+            if (ggml_node_get_use_count(cgraph, j) != 1 || (n->flags & GGML_TENSOR_FLAG_OUTPUT)) {
+                return false;
+            }
+            jr = j;
+            continue;
+        }
+        if (jr >= 0 && n->op == GGML_OP_LIGHTNING_INDEXER && n->src[1] == cgraph->nodes[jr]) {
+            const ggml_tensor * q = n->src[0];
+            if (q->ne[0] != 128 || q->ne[1] != 4 || q->ne[2] >= 8 || q->ne[3] != 1 || n->src[1]->ne[2] != ids->ne[0] ||
+                (n->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) {
+                return false;
+            }
+            ctx.li_dst = n;
+            ctx.li_src = src;
+            ctx.li_ids = ids;
+            return true;
+        }
+        if (n->src[0] == gr || n->src[1] == gr) {
+            return false;   // another use (use counts should rule this out)
+        }
+        // nothing in between may write the gathered memory
+        if (!ggml_cuda_is_view_or_noop(n)) {
+            const ggml_tensor * b = n;
+            while (b->view_src) {
+                b = b->view_src;
+            }
+            if (b == base) {
+                return false;
+            }
+        }
+    }
+    return false;
+}
+
 static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, const bool use_cuda_graph, const bool cuda_graph_update_required, const void * graph_key) {
     // GGML_CUDA_Q8_CACHE: q8_1 inputs are reused only within one evaluation
     cuda_ctx->q8_cache_epoch++;
@@ -4519,6 +4794,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                 stream_ctx.concurrent_events.clear();
             }
 
+            cuda_ctx->li_dst = nullptr;
             for (int i = 0; i < cgraph->n_nodes; i++) {
                 ggml_tensor * node = cgraph->nodes[i];
 #ifdef USE_CUDA_GRAPH
@@ -4586,6 +4862,9 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                     for (auto & e : cuda_ctx->q8_cache) {
                         if (e.base == vbase) { e.epoch = 0; }
                     }
+                }
+                if (ggml_cuda_li_gather_defer(*cuda_ctx, cgraph, i)) {
+                    continue;
                 }
                 {
                     const int hc_skip = ggml_cuda_hc_mix_fuse(*cuda_ctx, cgraph, i);
@@ -5173,12 +5452,11 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
             lc_gpu_ev & e = lc_ev[j % 4];
             if (e.done || cudaEventQuery(e.b) != cudaSuccess) { continue; }
             float ms = 0.0f;
-            CUDA_CHECK(cudaEventElapsedTime(&ms, e.a, e.b));
+            if (cudaEventElapsedTime(&ms, e.a, e.b) != cudaSuccess) { e.done = true; continue; }
             llama_prof_add(e.big ? "gpu.graph.tgt" : "gpu.graph.dft", ms * 1e3);
             if (e.chain) {
                 const lc_gpu_ev & p = lc_ev[(j + 3) % 4];
-                CUDA_CHECK(cudaEventElapsedTime(&ms, p.b, e.a));
-                if (ms < 20.0f) {
+                if (cudaEventElapsedTime(&ms, p.b, e.a) == cudaSuccess && ms < 20.0f) {
                     llama_prof_add(p.big ? (e.big ? "gpu.idle.tgt>tgt" : "gpu.idle.tgt>dft") : (e.big ? "gpu.idle.dft>tgt" : "gpu.idle.dft>dft"), ms * 1e3);
                 }
             }
@@ -6704,6 +6982,9 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     }
     if (strcmp(name, "ggml_backend_cuda_host_ptr_device") == 0) {
         return (void *)ggml_backend_cuda_host_ptr_device;
+    }
+    if (strcmp(name, "ggml_backend_cuda_buft_cc") == 0) {
+        return (void *)ggml_backend_cuda_buft_cc;
     }
     if (strcmp(name, "ggml_backend_cuda_vmm_chunk") == 0) {
         return (void *)ggml_backend_cuda_vmm_chunk;

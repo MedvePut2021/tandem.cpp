@@ -1194,10 +1194,23 @@ struct ggml_backend_sched_split {
     struct ggml_cgraph graph;
 };
 
+struct ggml_backend_sched_input_cache {
+    struct entry {
+        ggml_backend_buffer_t    buf = NULL;
+        std::vector<ggml_tensor> t;     // device copies, by position among the split's inputs
+        bool                     full = false;
+    };
+    std::unordered_map<uint64_t, entry> entries;   // key*64 + split
+    size_t max_size = 0, size = 0, n_hits = 0, n_misses = 0;
+};
+
 struct ggml_backend_sched {
     // GGML_SCHED_BATCH_INPUTS=2: per backend, an event recorded after the last user input copies
     ggml_backend_event_t input_copy_events[GGML_SCHED_MAX_BACKENDS] = {};
     bool                 input_copy_pending[GGML_SCHED_MAX_BACKENDS] = {};
+
+    ggml_backend_sched_input_cache_t input_cache;   // not owned
+    uint64_t                         input_cache_key;
     bool is_reset; // true if the scheduler has been reset since the last graph split
     bool is_alloc;
 
@@ -2332,7 +2345,51 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
                    (no_wait || (input->flags & GGML_TENSOR_FLAG_INPUT));
         };
         bool user_done = false;
-        if (batch_inputs && split_backend->iface.set_tensor_async != NULL) {
+        // the input cache: only for a split whose batched inputs are all user inputs (not the results of a CPU split)
+        ggml_backend_sched_input_cache::entry * ic_store = NULL;
+        std::vector<ggml_tensor *> ic_in;
+        if (sched->input_cache != NULL && no_wait && split_id < 64 && split_backend->iface.cpy_tensor_async != NULL) {
+            bool ok = true;
+            for (int input_id = 0; input_id < split->n_inputs; input_id++) {
+                struct ggml_tensor * input = split->inputs[input_id];
+                if (batched(input)) {
+                    const struct ggml_tensor * base = input->view_src ? input->view_src : input;
+                    ok = ok && (base->flags & GGML_TENSOR_FLAG_INPUT) && ggml_is_contiguous(input);
+                    ic_in.push_back(input);
+                }
+            }
+            if (ok && !ic_in.empty()) {
+                auto * ic = sched->input_cache;
+                auto & e = ic->entries[sched->input_cache_key*64 + split_id];
+                bool same = e.buf != NULL && e.t.size() == ic_in.size();
+                for (size_t i = 0; same && i < ic_in.size(); ++i) {
+                    same = ggml_are_same_layout(&e.t[i], ic_in[i]);
+                }
+                if (same) {
+                    static const bool check = getenv("GGML_SCHED_INPUT_CACHE_CHECK") != nullptr && atoi(getenv("GGML_SCHED_INPUT_CACHE_CHECK")) != 0;
+                    for (size_t i = 0; i < ic_in.size(); ++i) {
+                        if (check) {
+                            std::vector<uint8_t> v(ggml_nbytes(ic_in[i]));
+                            ggml_backend_synchronize(split_backend);
+                            ggml_backend_tensor_get(&e.t[i], v.data(), 0, v.size());
+                            if (memcmp(v.data(), ic_in[i]->data, v.size()) != 0) {
+                                GGML_ABORT("input cache: %s (key %llu, split %d) differs from the host data", ic_in[i]->name,
+                                    (unsigned long long) sched->input_cache_key, split_id);
+                            }
+                        }
+                        ggml_backend_tensor_copy_async(split_backend, split_backend, &e.t[i], tensor_copy(ic_in[i], split_backend_id, sched->cur_copy));
+                    }
+                    ic->n_hits++;
+                    user_done = true;
+                } else {
+                    ic->n_misses++;
+                    if (e.buf == NULL && !e.full) {
+                        ic_store = &e;
+                    }
+                }
+            }
+        }
+        if (!user_done && batch_inputs && split_backend->iface.set_tensor_async != NULL) {
             int n_user = 0;
             for (int input_id = 0; input_id < split->n_inputs; input_id++) {
                 struct ggml_tensor * input = split->inputs[input_id];
@@ -2397,6 +2454,39 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
             }
         }
 
+        if (ic_store != NULL && user_done) {
+            // the uploads are queued on this backend: keep their results before the split's compute can reuse the memory
+            ic_store->full = true;   // one attempt
+            ggml_backend_buffer_type_t buft = ggml_backend_get_default_buffer_type(split_backend);
+            const size_t al = ggml_backend_buft_get_alignment(buft);
+            size_t total = 0;
+            for (ggml_tensor * t : ic_in) {
+                total += GGML_PAD(ggml_backend_buft_get_alloc_size(buft, t), al);
+            }
+            size_t dfree = 0, dtotal = 0;
+            ggml_backend_dev_memory(ggml_backend_get_device(split_backend), &dfree, &dtotal);
+            // 256 MiB stay free beside it: the backend's memory pool grows with the batch's temporaries
+            if (sched->input_cache->size + total <= sched->input_cache->max_size && dfree > total + ((size_t) 256 << 20)) {
+                ic_store->buf = ggml_backend_buft_alloc_buffer(buft, total);
+            }
+            if (ic_store->buf != NULL) {
+                sched->input_cache->size += total;
+                char * base = (char *) ggml_backend_buffer_get_base(ic_store->buf);
+                ic_store->t.resize(ic_in.size());
+                for (size_t i = 0; i < ic_in.size(); ++i) {
+                    ggml_tensor & c = ic_store->t[i];
+                    c = *ic_in[i];
+                    c.buffer    = ic_store->buf;
+                    c.data      = base;
+                    c.view_src  = NULL;
+                    c.view_offs = 0;
+                    c.extra     = NULL;
+                    base += GGML_PAD(ggml_backend_buft_get_alloc_size(buft, ic_in[i]), al);
+                    ggml_backend_tensor_copy_async(split_backend, split_backend, tensor_copy(ic_in[i], split_backend_id, sched->cur_copy), &c);
+                }
+            }
+        }
+
         // copy the input tensors to the split backend
         // the weights in host memory are copied last, so that the copy callback can read the other inputs of the split
         bool host_read_pending = false;
@@ -2426,7 +2516,16 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
         llama_prof_lap("lap.d_sched_inputs");
         lc_prof_sp.~llama_prof_scope(); new (&lc_prof_sp) llama_prof_scope(lc_cpu ? (lc_big ? "sched.compute.cpu.tgt" : "sched.compute.cpu.dft") : (lc_big ? "sched.compute.gpu.tgt" : "sched.compute.gpu.dft"));
         if (!sched->callback_eval) {
+            const int64_t lc_t0 = llama_prof_on() ? ggml_time_us() : 0;
             enum ggml_status ec = ggml_backend_graph_compute_async(split_backend, &split->graph);
+            if (lc_t0 && lc_cpu && ggml_time_us() - lc_t0 > 200000) {   // LLAMA_HOST_PROF: what a slow CPU split runs
+                std::string nm;
+                for (int j = 0; j < split->graph.n_nodes && j < 12; ++j) {
+                    const ggml_tensor * t = split->graph.nodes[j];
+                    nm += std::string(" ") + ggml_op_name(t->op) + ":" + t->name + "(" + (t->src[0] ? t->src[0]->name : "-") + ")";
+                }
+                fprintf(stderr, "lc-slow-cpu split %d: %d nodes, %.0f ms:%s\n", split_id, split->graph.n_nodes, (ggml_time_us() - lc_t0)/1e3, nm.c_str());
+            }
             if (ec != GGML_STATUS_SUCCESS) {
                 return ec;
             }
@@ -2665,6 +2764,34 @@ enum ggml_status ggml_backend_sched_graph_compute_async(ggml_backend_sched_t sch
     }
 
     return ggml_backend_sched_compute_splits(sched);
+}
+
+ggml_backend_sched_input_cache_t ggml_backend_sched_input_cache_new(size_t max_size) {
+    auto * c = new ggml_backend_sched_input_cache;
+    c->max_size = max_size;
+    return c;
+}
+
+void ggml_backend_sched_input_cache_free(ggml_backend_sched_input_cache_t cache) {
+    if (cache == NULL) {
+        return;
+    }
+    for (auto & it : cache->entries) {
+        ggml_backend_buffer_free(it.second.buf);
+    }
+    delete cache;
+}
+
+void ggml_backend_sched_input_cache_stats(ggml_backend_sched_input_cache_t cache, size_t * size, size_t * n_hits, size_t * n_misses) {
+    *size     = cache->size;
+    *n_hits   = cache->n_hits;
+    *n_misses = cache->n_misses;
+}
+
+void ggml_backend_sched_set_input_cache(ggml_backend_sched_t sched, ggml_backend_sched_input_cache_t cache, uint64_t key) {
+    GGML_ASSERT(sched);
+    sched->input_cache     = cache;
+    sched->input_cache_key = key;
 }
 
 void ggml_backend_sched_wait_input_copies(ggml_backend_sched_t sched) {

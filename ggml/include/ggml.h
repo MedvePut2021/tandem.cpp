@@ -2830,6 +2830,12 @@ extern "C" {
         // them to dst and to the answer area (the host reads the device's choice there), rings and does not wait for ack
         uint64_t dp_map;
         uint32_t dp_zero, dp_on;
+        // miss split (sp_n > 0, device plan only): of a call's missed experts the backend copies about sp_share of them itself into the
+        // spare slots sp_first .. sp_first + sp_n - 1 (used by this layer only) and answers those slots; the CPU computes the others.
+        // sp_share is read at each call; the weights: sp_nb tensors, expert e at sp_src + e*sp_esz, slot s at sp_dst + s*sp_esz
+        uint32_t sp_n, sp_first, sp_nb;
+        float    sp_share;
+        uint64_t sp_src[4], sp_dst[4], sp_esz[4];
     };
     struct ggml_moe_db_fill { uint64_t src, dst, n; }; // host source, device destination, bytes
     // scratch: from word (n_ids + 1) & ~1: n_fill, pad, then max_fill ggml_moe_db_fill; with K: n_late, pad, max_fill

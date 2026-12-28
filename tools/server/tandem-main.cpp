@@ -74,6 +74,51 @@ struct tandem_args {
     }
 };
 
+// True if any -ot pattern matches an expert tensor (the loader regex-searches tensor names): only then did the user place
+// the experts. "-ot ^token_embd\.weight=CPU" or "-ot attn=CUDA1" leaves the expert-cache default on. A pattern that does not
+// compile counts as placing them (the server will report it).
+static bool ot_places_experts(const tandem_args & a) {
+    static const char * kinds[] = {"ffn_gate_exps", "ffn_up_exps", "ffn_down_exps", "ffn_gate_up_exps"};
+    for (size_t i = 0; i < a.v.size(); ++i) {
+        std::string val;
+        for (const char * n : {"-ot", "--override-tensor"}) {
+            const size_t l = strlen(n);
+            if (a.v[i] == n && i + 1 < a.v.size()) {
+                val = a.v[i + 1];
+            } else if (a.v[i].size() > l && a.v[i].compare(0, l, n) == 0 && a.v[i][l] == '=') {
+                val = a.v[i].substr(l + 1);
+            }
+        }
+        size_t start = 0;
+        while (start < val.size()) {
+            size_t end = val.find(',', start);
+            if (end == std::string::npos) {
+                end = val.size();
+            }
+            const std::string item = val.substr(start, end - start);
+            start = end + 1;
+            const size_t eq = item.rfind('=');
+            const std::string pat = eq == std::string::npos ? item : item.substr(0, eq);
+            if (pat.empty()) {
+                continue;
+            }
+            try {
+                const std::regex re(pat);
+                for (int il = 0; il < 256; ++il) {
+                    for (const char * k : kinds) {
+                        if (std::regex_search("blk." + std::to_string(il) + "." + k + ".weight", re)) {
+                            return true;
+                        }
+                    }
+                }
+            } catch (const std::regex_error &) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
 struct tandem_plan {
     std::vector<std::string> add;                                  // flags appended to argv
     std::vector<std::pair<std::string, std::string>> env;          // environment set before the server starts
@@ -383,6 +428,7 @@ static tandem_plan make_plan(const tandem_args & a) {
     double vram = 0.0;
     std::string gpu_name;
     int n_gpu = 0;
+    int gpu_cc = 0;   // NVIDIA: 700 = Volta; 0: other
     for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
         ggml_backend_dev_t dev = ggml_backend_dev_get(i);
         if (ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_GPU) {
@@ -393,6 +439,10 @@ static tandem_plan make_plan(const tandem_args & a) {
         vram += total / GiB;
         if (n_gpu++ == 0) {
             gpu_name = ggml_backend_dev_name(dev);
+            ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(dev);
+            auto fcc = strcmp(ggml_backend_reg_name(reg), "CUDA") == 0 ?
+                (int (*)(ggml_backend_buffer_type_t)) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_buft_cc") : nullptr;
+            gpu_cc = fcc ? fcc(ggml_backend_dev_buffer_type(dev)) : 0;
         }
     }
     // tests: plan for another machine (TANDEM_ASSUME_VRAM_GIB, _RAM_GIB, _CORES), like tandem-run.py's --assume-*
@@ -433,8 +483,14 @@ static tandem_plan make_plan(const tandem_args & a) {
     }
     // Qwen4's own MTP layer: only when no head was found next to the model. The separate head drafts faster in tandem.cpp
     // (Qwen4-35B, pcbox: 221 vs 169 tok/s on 16 GB, 112 vs 69 on 8 GB, same weights both sides, NOTES 2026-12-18)
+    // Qwen4 on a 6 GB card (5.5-7.5 GiB: laptops report under 6.0) drafts only up to -c 32768: the head won at 16k-20k
+    // (GTX 1070 held to 6 GB: 41.7 vs 31.7 tok/s; GTX 1060 6 GB: 25.1 vs 21.7) and lost at 36k-64k, where it and the KV left
+    // no VRAM for the expert cache (6 GB + 24 GB RAM, -c 65536, llama-benchy tg512 @ d32768: 37.2 vs 85.0, NOTES 2026-12-18).
+    // Under 5.5 GiB (4 GB cards) no drafts (52.7 vs 48.2 tok/s without, NOTES 2026-12-07). The launcher measures on vs off
+    const int ctx_req = a.has({"-c", "--ctx-size"}) ? atoi(a.value({"-c", "--ctx-size"}).c_str()) : 16384;
+    const bool draft_ok = !qwen4 || vram >= 7.5 || (vram >= 5.5 && ctx_req > 0 && ctx_req <= 32768);
     bool own_mtp = false;
-    if (qwen4 && vram >= 6 && h.nextn > 0 && !head_given && !spec_given && kind != DRAFT_MTP && n_heads == 0) {   // under 6 GB: no drafts (below); several heads: -md picks
+    if (qwen4 && draft_ok && h.nextn > 0 && !head_given && !spec_given && kind != DRAFT_MTP && n_heads == 0) {   // small cards: no drafts (below); several heads: -md picks
         const bool stale = mtp_fingerprint(model) == QWEN4_MTP_STALE;
         p.note("(no MTP head found)", std::string("drafting with the model's own MTP layer") +
                (stale ? ", which has the weights from before Qwen's 2026-12-07 update" : "") +
@@ -443,11 +499,11 @@ static tandem_plan make_plan(const tandem_args & a) {
         kind = DRAFT_MTP;
         own_mtp = true;
     }
-    // Qwen4 on a card under 6 GB: a found head is left out (its VRAM is worth more as expert cache: 52.7 vs 48.2 tok/s
-    // on a 4 GB stand-in, NOTES 2026-12-07); a head given with -md is used, its experts in RAM and a 32k draft vocabulary
-    const bool small_card = qwen4 && vram < 6;
+    // a found head is left out where drafts do not pay (draft_ok above). A head given with -md is used (under 5.5 GiB with
+    // its experts in RAM and a 32k draft vocabulary)
+    const bool small_card = qwen4 && vram < 5.5;
     bool small_skip = false;
-    if (small_card && kind == DRAFT_MTP && !head_given) {
+    if (!draft_ok && kind == DRAFT_MTP && !head_given) {
         head.clear();
         kind = DRAFT_NONE;
         small_skip = true;
@@ -457,7 +513,20 @@ static tandem_plan make_plan(const tandem_args & a) {
     if (!a.has({"-ngl", "--gpu-layers", "--n-gpu-layers"})) {
         p.flag({"-ngl", "99"}, "all layers on the GPU; the expert cache does the placement");
     }
+    if (!a.has({"-bs", "--backend-sampling", "--no-backend-sampling"}) && getenv("LLAMA_ARG_BACKEND_SAMPLING") == nullptr) {
+        // without it the host copies the full logits (~1 MB) every token and samples on the CPU while the GPU idles:
+        // 6 GB card, Qwen4-35B no draft, tg 71.5 -> 73.8 tok/s (NOTES 2026-12-20)
+        p.flag({"-bs"}, "sample on the GPU: no logits copy and CPU sampling per token (+3% decode); --no-backend-sampling to turn off");
+    }
     const bool small = small_card;
+    // 6 GB NVIDIA cards (Volta and newer) with RAM for the whole model: prompts layer by layer instead of 256-token batches. 5060 Ti held to
+    // 6 GB, UD-Q4_K_XL + head, 16k first token 61 -> 12 s, decode 69 -> 67 tok/s (NOTES 2026-12-24). A GTX 1070 lost 18% decode.
+    // TANDEM_PROMPT6=0: off
+    // Less RAM than the model + 12 GiB: the same with the experts copied from the file's pages (24 GB)
+    // or read from the SSD (16 GB): 16k first token 61 -> 13 s and 69 -> 10 s, decode the same (NOTES 2026-12-25)
+    const char * p6 = getenv("TANDEM_PROMPT6");
+    const bool prompt6 = qwen4 && !small && vram < 6.5 && n_gpu == 1 && gpu_cc >= 700 && !(p6 && atoi(p6) == 0) &&
+        !a.has({"-b", "--batch-size", "-ub", "--ubatch-size", "-lm", "--load-mode", "-otd", "--override-tensor-draft", "--spec-draft-override-tensor"});
     int ctx = atoi(a.value({"-c", "--ctx-size"}).c_str());
     if (!a.has({"-c", "--ctx-size"})) {
         if (small) {
@@ -472,6 +541,23 @@ static tandem_plan make_plan(const tandem_args & a) {
     if (small && !a.has({"-ub", "--ubatch-size"})) {
         snprintf(buf, sizeof(buf), "%.0f GiB card: the 512-token prompt batch needs ~1 GiB of compute buffer, 256 ~0.1 GiB", vram);
         p.flag({"-ub", "256"}, buf);
+    } else if (prompt6) {
+        p.note("(no -ub 256)", "6 GiB card: long prompts run layer by layer, in 1024-token batches in memory lent by the expert cache");
+        p.setenv_if_unset("LLAMA_LM_UBATCH", "1024", "prompt batch size of the layer-by-layer prompts");
+        p.setenv_if_unset("LLAMA_MOE_STREAM_BUFS", "1", "one staged layer at a time");
+        p.setenv_if_unset("LLAMA_LM_MIN_TOKENS", "1200", "shorter prompts: 256-token batches with only the experts they use");
+        p.setenv_if_unset("LLAMA_MOE_LEND_SLACK_MIB", "256", "headroom for 1024-token prompt batches");
+        if (ram < size + 12) {
+            p.setenv_if_unset("LLAMA_KV_ONDEMAND", "1", "the context's memory serves the expert cache until it is needed");
+            p.setenv_if_unset("LLAMA_LM_CARRY_VRAM_MIB", "2000", "states between layers stay in VRAM where they fit");
+            p.setenv_if_unset("LLAMA_LM_ASYNC_CARRY", "1", "(same)");
+            p.setenv_if_unset("LLAMA_LM_INPUT_CACHE_MIB", "512", "a prompt's inputs are sent once");
+            if (!a.has({"-ctxcp", "--ctx-checkpoints", "--swa-checkpoints"})) {
+                p.flag({"-ctxcp", "4"}, "4 saved context states of ~70 MiB instead of 32: the RAM is full");
+            }
+            p.setenv_if_unset("LLAMA_MOE_ARENA_RESERVE_MIB", "5120", "RAM left free beside the experts: less, and the system stalls for seconds");
+            p.setenv_if_unset("LLAMA_MOE_STREAM_MAPPED", "1", "whole layers are sent from the file's pages in RAM");
+        }
     } else if (qwen4 && vram < 6.5 && !a.has({"-ub", "--ubatch-size"})) {
         // 6 GB cards report 6.0 GiB, so they miss the small-card rule; with 512-token batches a 16k prompt ran out of memory at
         // any context (GTX 1070 held to 6 GB: 16k, 24k, 32k; 64k already at start), 256 is fine (NOTES 2026-12-17)
@@ -479,9 +565,9 @@ static tandem_plan make_plan(const tandem_args & a) {
         p.flag({"-ub", "256"}, buf);
     }
     const double kv = 0.7 * (ctx > 0 ? ctx : 16384) / 16384.0;
-    const bool placed = a.has({"-cmoe", "--cpu-moe", "-ncmoe", "--n-cpu-moe", "-ot", "--override-tensor", "--moe-cache-mib"});
+    const bool placed = a.has({"-cmoe", "--cpu-moe", "-ncmoe", "--n-cpu-moe", "--moe-cache-mib"}) || ot_places_experts(a);
     if (placed) {
-        p.note("(experts placed by your flags)", "-cmoe / -ncmoe / -ot / --moe-cache-mib given: no expert-cache default");
+        p.note("(experts placed by your flags)", "-cmoe / -ncmoe / --moe-cache-mib or an -ot on expert tensors given: no expert-cache default");
     } else if (size + head_gib + kv + 2 < vram) {
         snprintf(buf, sizeof(buf), "the %.0f GiB model fits in %.0f GiB of VRAM: no expert cache needed", size, vram);
         p.note("(no -cmoe)", buf);
@@ -516,6 +602,18 @@ static tandem_plan make_plan(const tandem_args & a) {
         }
     };
     if (kind == DRAFT_MTP && !spec_given) {
+        // the launcher's own placement, also when the user spelled it out
+        const bool cache_auto = !placed || (a.value({"--moe-cache-mib"}) == "auto" && !a.has({"-ncmoe", "--n-cpu-moe"}) && !ot_places_experts(a));
+        const char * zs = getenv("LLAMA_MOE_ZERO_SPLIT");
+        // cards up to 8 GB in zero-split decode (NVIDIA Volta or newer, RAM for the whole model) with the separate head
+        const bool zs_small = qwen4 && !small && !own_mtp && cache_auto && vram < 8.5 && n_gpu == 1 && gpu_cc >= 700 && ram >= size + 12 &&
+            !(zs && atoi(zs) == 0);
+        // the 6 GB plan's shared expert cache on 8 GB too: UD-Q4_K_XL, 5070 Ti held to 8 GB 123 -> 127 tok/s, 5060 Ti 107 -> 109, first token of
+        // a 16k prompt +0.15 / +0.2 s, of a 45k one 15.8 -> 12.8 s / 32.5 -> 25.5 s (2026-12-26). TANDEM_SHARE8=0: off
+        const char * s8 = getenv("TANDEM_SHARE8");
+        const bool share8 = zs_small && !prompt6 && h.nextn > 0 && !(s8 && atoi(s8) == 0) &&
+            !a.has({"-ub", "--ubatch-size", "-otd", "--override-tensor-draft", "--spec-draft-override-tensor"}) &&
+            !(getenv("LLAMA_MTP_GRAFT") && atoi(getenv("LLAMA_MTP_GRAFT")) == 0);
         if (small) {
             p.setenv_if_unset("LLAMA_MTP_DRAFT_VOCAB", "32000", "the MTP head drafts from the 32k most common tokens (less VRAM on a small card)");
             snprintf(buf, sizeof(buf), "MTP head (a %.0f GiB card may not have room for it: on 4 GB the Q8_0 head ran out of memory, a Q4_0 head ran 48.2 vs 52.7 tok/s without; drop -md if it fails or is slower)", vram);
@@ -526,11 +624,42 @@ static tandem_plan make_plan(const tandem_args & a) {
         } else {
             p.setenv_if_unset("LLAMA_MTP_DRAFT_VOCAB", "100000", "the MTP head drafts from the 100k most common tokens (cheaper output matmul)");
             add_md("draft-mtp", "MTP head");
+            if (prompt6 || share8) {
+                p.setenv_if_unset("LLAMA_MTP_SHARE_CACHE", "1", "the draft layer's experts go through the expert cache: ~430 MiB more of it");
+                p.setenv_if_unset("LLAMA_MTP_EXPS_GPU", "0", "(same)");
+                p.setenv_if_unset("LLAMA_MOE_DRAFT_EXTRA_MIB", "384", "(same)");
+                p.setenv_if_unset("LLAMA_MTP_UBATCH", "256", "the draft's own batches stay small");
+                p.setenv_if_unset("LLAMA_MTP_UBATCH_LENT", "1024", "but not while a prompt has the cache's memory");
+                p.setenv_if_unset("LLAMA_MTP_STREAM_ONCE", "1", "and its layer is sent once per prompt");
+                const char * gr = getenv("LLAMA_MTP_GRAFT");
+                if (!own_mtp && h.nextn > 0 && !(gr && atoi(gr) == 0)) {
+                    // a second model's experts never reach the cache (it is sized before the head loads): they ran on the CPU,
+                    // 2.1 ms per draft instead of 0.9 (5070 Ti held to 6 GB: 78 -> 92 tok/s, 5060 Ti 74 -> 82, 2026-12-24)
+                    p.setenv_if_unset("LLAMA_MTP_GRAFT", "1", "the head replaces the model's own MTP layer, to share its expert cache");
+                } else if (!own_mtp) {
+                    p.flag({"-otd", "_exps=CPU"}, "the head's experts in RAM: the card has no room for them");
+                }
+            }
+        }
+        if (share8 && a.has({"--spec-draft-n-max"})) {
+            const int n = std::max(6, atoi(a.value({"--spec-draft-n-max"}).c_str()) + 2);
+            p.setenv_if_unset("LLAMA_MOE_POOL_MIN_TOK", std::to_string(n).c_str(), "the draft layer's cache holds a catch-up batch's experts");
         }
         if (!a.has({"--spec-draft-sampling"})) {
             p.flag({"--spec-draft-sampling", "probabilistic"}, "drafts sampled like the model, so sampled output stays exact");
         }
-        if (!a.has({"--spec-draft-n-max"})) {
+        // the draft count follows the head's confidence on those cards. UD-Q4_K_XL at 8 GB: 5070 Ti 118 -> 126 tok/s; 6 GB: 5070 Ti 89 -> 96, 5060 Ti 80 -> 86; 16 GB: even; a
+        // GTX 1070 lost 10% (2026-12-26). TANDEM_VAR_DRAFT=0: off
+        const char * vd = getenv("TANDEM_VAR_DRAFT");
+        const bool var_draft = zs_small && !(vd && atoi(vd) == 0) && !a.has({"--spec-draft-n-max"});
+        if (var_draft) {
+            p.flag({"--spec-draft-n-max", "4"}, "up to 4 drafts, fewer when the head is unsure:");
+            p.setenv_if_unset("LLAMA_MTP_CUM", "0.60", "draft on while the chance that all drafts hold is at least 60%");
+            p.setenv_if_unset("LLAMA_MOE_DRAFT_CUT", "0", "(no fixed cut of the draft count)");
+            p.setenv_if_unset("LLAMA_SRV_KEEP_SAMPLER", "1", "requests with the same sampling settings keep the prepared graphs");
+            p.setenv_if_unset("LLAMA_KV_N_PAD", "2048", "a growing chat changes the graphs every 2048 tokens instead of 256");
+            p.setenv_if_unset("LLAMA_MOE_POOL_MIN_TOK", "6", "the draft layer's cache holds a catch-up batch's experts");
+        } else if (!a.has({"--spec-draft-n-max"})) {
             if (qwen4) {
                 p.flag({"--spec-draft-n-max", "3"}, "3 drafts");
             } else if (vram <= 24.5 || cores <= 10) {
@@ -543,10 +672,10 @@ static tandem_plan make_plan(const tandem_args & a) {
             p.setenv_if_unset("LLAMA_MOE_DRAFT_CUT", "auto", "one draft less when the expert cache holds < 50% of the experts");
             p.setenv_if_unset("LLAMA_MOE_VRAM_FREQ", "auto", "evict by use count when the experts outside VRAM exceed half the RAM");
         }
-        if (!a.has({"-bs", "--backend-sampling"})) {
-            p.flag({"-bs"}, "backend sampling (needed with the MTP head)");
-        }
-        if (!a.has({"-ot", "--override-tensor"})) {
+        if (qwen4 && vram < 8.5) {
+            // 5070 Ti held to 8 GB, 3 drafts: 111 -> 121 tok/s; whole (16 GB): no gain at n=40 (2026-12-25)
+            p.note("(token embedding in RAM)", "its VRAM does more as expert cache on a card up to 8 GiB");
+        } else if (!a.has({"-ot", "--override-tensor"})) {
             p.flag({"-ot", "^token_embd\\.weight=" + gpu_name}, "keep the token embedding on the GPU");
         }
     } else if (kind == DRAFT_EAGLE3 && !spec_given) {
@@ -571,7 +700,8 @@ static tandem_plan make_plan(const tandem_args & a) {
     } else if (head_given && !spec_given) {
         p.note("(draft not recognised)", head + " is not an MTP head or EAGLE3 draft for this model: give --spec-type yourself");
     } else if (small_skip) {
-        snprintf(buf, sizeof(buf), "%.0f GiB card: the head's VRAM is worth more as expert cache (52.7 vs 48.2 tok/s on 4 GB); -md to try it", vram);
+        snprintf(buf, sizeof(buf), vram < 5.5 ? "%.0f GiB card: the head's VRAM is worth more as expert cache; -md to try it"
+                                                 : "%.0f GiB card above -c 32768: the head and the KV leave no VRAM for the expert cache (64k: 37 vs 85 tok/s without); -md to try it", vram);
         p.note("(no MTP head)", buf);
     } else if (!spec_given) {
         if (n_heads > 1) {

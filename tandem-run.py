@@ -64,7 +64,9 @@ REGISTRY["qwen4-35b"] = {
     "draft_file": "MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf",
     "draft_gib": 1.9,
     "draft_why": "the MTP head drafts tokens: ~1.7x faster decode than without, and 1.3-1.6x faster than the GGUF's own MTP layer in tandem.cpp",
-    "draft_min_vram_gib": 6,   # 4 GB cards: the head's VRAM is worth more as expert cache (52.7 vs 48.2 tok/s)
+    "draft_min_vram_gib": 5.5,   # 4 GB cards: the head's VRAM is worth more as expert cache (52.7 vs 48.2 tok/s). 6 GB cards
+                                  # (laptops report under 6.0) get the head and calibration measures it against no drafts: it won
+                                  # at 16-20k (1070 +31%, 1060 +15%) and lost at 64k (37 vs 85 tok/s, NOTES 2026-12-18)
     # unsloth replaced the head in place after Qwen's 2026-12-07 MTP weight update (same name and size; ~16-18% faster
     # decode, NOTES 2026-12-14). sha256 of the pre-update file, to tell users who downloaded it before then:
     "draft_stale_sha256": {"397b01d27efe1fc0f3f53bafb33f9d4f065cb1c22d7e4b5d042823e03b571f89": "the 2026-12-05 head (before Qwen's 12-07 MTP update)"},
@@ -602,8 +604,19 @@ def ram_notes(p, hw, m, args):
 
 
 
+def calib_off(m, calib):
+    """Calibration found the model faster without drafts (draft_n 0): plan as without the draft."""
+    if not (calib and calib.get("draft_n") == 0 and (m.draft or m.embedded_mtp)):
+        return m, False
+    m2 = Model()
+    m2.__dict__.update(m.__dict__)
+    m2.draft, m2.embedded_mtp = None, None
+    return m2, True
+
+
 def choose_flags_tserver(hw, m, args, calib=None):
     """tandem-server adds the tuning flags itself (same rules); the launcher keeps what only it knows."""
+    m, off = calib_off(m, calib)
     p = Plan()
     p.build = getattr(args, "build", "unknown")
     kind = m.entry["kind"] if m.entry else None
@@ -618,6 +631,8 @@ def choose_flags_tserver(hw, m, args, calib=None):
             n, why = draft_rule_qwen(hw)
         elif kind == "gptoss-eagle3" and hw.cores >= 10:
             n, why = (3, "cards <= 24 GB") if hw.vram_gib <= 24.5 else (4, "larger cards")
+        elif kind == "qwen4-mtp":
+            n, why = 3, "3 drafts"
         if n:
             if calib and calib.get("draft_n"):
                 n, why = calib["draft_n"], "from calibration (%s)" % calib.get("date", "?")
@@ -625,6 +640,13 @@ def choose_flags_tserver(hw, m, args, calib=None):
             p.draft_n = n
     elif m.embedded_mtp:
         p.reasons.append(("(MTP layer in the GGUF)", "tandem-server drafts with the model's own MTP layer: no separate head"))
+        if kind == "qwen4-mtp":
+            p.draft_n = 3
+            if calib and calib.get("draft_n"):
+                p.draft_n = calib["draft_n"]
+                p.add(f"--spec-draft-n-max {p.draft_n}", "from calibration (%s)" % calib.get("date", "?"))
+    elif off:
+        p.add("--spec-type none", "from calibration (%s): faster without drafts on this machine" % calib.get("date", "?"))
     elif getattr(args, "small_card_no_draft", False):
         p.add("--spec-type none", f"{hw.vram_gib:.0f} GiB card: the head's VRAM is worth more as expert cache (measured 52.7 vs 48.2 tok/s); --draft to try it")
     elif args.no_draft:
@@ -668,6 +690,7 @@ def server_plan(argv, env):
 def choose_flags(hw, m, args, calib=None):
     if is_tserver(args.server_bin):
         return choose_flags_tserver(hw, m, args, calib)
+    m, off = calib_off(m, calib)
     p = Plan()
     p.build = getattr(args, "build", "unknown")
     ram, vram, cores = hw.ram_gib, hw.vram_gib, hw.cores
@@ -691,7 +714,7 @@ def choose_flags(hw, m, args, calib=None):
         p.add("-cmoe --moe-cache-mib auto", "experts stay in RAM; leftover VRAM becomes the expert cache")
     p.add("-np 1", "one conversation (default would open 4 slots sharing a small context)")
     kind = m.entry["kind"] if m.entry else None
-    small = kind == "qwen4-mtp" and vram < 6
+    small = kind == "qwen4-mtp" and vram < 5.5   # 4 GB cards (6 GB laptops report under 6.0)
     if small and not args.ctx_given:
         args.ctx = 8192
         p.add(f"-c {args.ctx}", f"context 8192 on a {vram:.0f} GiB card: at 20k the KV leaves no VRAM for the expert cache (44 vs 52.7 tok/s)")
@@ -730,11 +753,17 @@ def choose_flags(hw, m, args, calib=None):
         else:
             p.add(["--spec-type", "draft-mtp", "--spec-draft-sampling", "probabilistic"],
                   "the GGUF's own MTP layer drafts (no separate head); probabilistic draft sampling keeps sampled output exact")
-        p.add("--spec-draft-n-max 3", "3 drafts")
+        n, nwhy = 3, "3 drafts"
+        if calib and calib.get("draft_n"):
+            n, nwhy = calib["draft_n"], "from calibration (%s)" % calib.get("date", "?")
+        p.add(f"--spec-draft-n-max {n}", nwhy)
+        p.draft_n = n
         p.set_env("LLAMA_MOE_DRAFT_CUT", "auto", "one draft less when the expert cache holds < 50% of the experts (Qwen4-35B: 2 drafts +2-8% there)")
         p.set_env("LLAMA_MOE_VRAM_FREQ", "auto", "evict by use count when the experts outside VRAM exceed half the RAM (Qwen4-35B, 16 GB of RAM, 3-7 GB cache: +12-22%; neutral on a 4 GB laptop)")
         p.add("-bs", "backend sampling (needed with the MTP head)")
         p.add(["-ot", r"^token_embd\.weight=CUDA0"], "keep the token embedding on the GPU")
+    elif off:
+        p.reasons.append(("(no draft)", "from calibration (%s): faster without drafts on this machine" % calib.get("date", "?")))
     elif getattr(args, "small_card_no_draft", False):
         p.reasons.append(("(no MTP head)", f"{vram:.0f} GiB card: the head's VRAM is worth more as expert cache (measured 52.7 vs 48.2 tok/s)"))
     elif m.draft and kind == "qwen38-mtp":
@@ -931,26 +960,28 @@ def start_server(argv, env, log_path):
 
 
 def calibrate(hw, m, args, plan, env_argv_fn):
-    """Boot once with the rule's choice, measure; try neighbouring draft counts (each needs a restart: this build
-    ignores per-request speculative.n_max) only while budget remains. Returns a calibration dict."""
+    """Boot once with the rule's choice, measure; then without drafts (always: whether drafts pay depends on the model, the
+    card, the RAM and the context, e.g. Qwen4 on 6 GB at 64k: 37 tok/s with the head, 85 without); then neighbouring draft
+    counts (each needs a restart: this build ignores per-request speculative.n_max) only while budget remains.
+    Returns a calibration dict; draft_n 0 = no drafts."""
     os.makedirs(CACHE_DIR, exist_ok=True)
     log = os.path.join(CACHE_DIR, "calibration.server.log")
     results = {}
     t_start = time.time()
     # search: the rule's n, then climb (n+1, n+2, ...) while each step wins by >= 3%; if n+1 is not 3% better, try n-1 once,
     # but only with an explicit --calibrate (it costs one more restart, beyond the first-run budget)
-    queue, tried, n_max_try = [plan.draft_n], set(), (plan.draft_n or 0) + 2   # >3 tokens may need a bigger margin (README)
+    queue, tried, n_max_try = [plan.draft_n, 0], set(), (plan.draft_n or 0) + 2   # >3 tokens may need a bigger margin (README)
     while queue:
         n = queue.pop(0)
-        if n in tried or n > n_max_try or (n is not None and n < 2):
+        if n in tried or n > n_max_try or (n is not None and n != 0 and n < 2):
             continue
         tried.add(n)
-        if len(tried) > 1 and time.time() - t_start > args.calib_budget_s:
+        if n != 0 and len(tried) > 2 and time.time() - t_start > args.calib_budget_s:
             say(f"calibration: budget of {args.calib_budget_s}s spent, stopping")
             break
-        pl = choose_flags(hw, m, args, calib={"draft_n": n} if n else None)
+        pl = choose_flags(hw, m, args, calib={"draft_n": n} if n is not None else None)
         argv, env = env_argv_fn(pl)
-        say(f"calibration: starting server" + (f" with draft n_max={n}" if n else ""))
+        say(f"calibration: starting server" + (" without drafts" if n == 0 else f" with draft n_max={n}" if n else ""))
         proc = start_server(argv, env, log)
         try:
             if not wait_ready(proc, args.port):
@@ -958,11 +989,11 @@ def calibrate(hw, m, args, plan, env_argv_fn):
                 break
             measure(args.port, 64)           # warm-up (graphs, caches)
             tps = measure(args.port)
-            say(f"calibration: n_max={n}: {tps:.1f} tok/s")
-            results[n if n else 0] = tps
+            say(f"calibration: " + ("no drafts" if n == 0 else f"n_max={n}") + f": {tps:.1f} tok/s")
+            results[n if n is not None else 0] = tps
         finally:
             stop_group(proc)
-        if n is None or n not in results:
+        if n is None or n == 0 or n not in results:
             continue
         base = results[plan.draft_n]
         if n == plan.draft_n:
@@ -978,7 +1009,7 @@ def calibrate(hw, m, args, plan, env_argv_fn):
     best = max(results, key=results.get)
     if plan.draft_n in results and results[best] < results[plan.draft_n] * 1.02:
         best = plan.draft_n          # inside noise: keep the rule's choice
-    return {"draft_n": best or None, "tok_s": results, "date": time.strftime("%Y-%m-%d"), "gpu": hw.gpu,
+    return {"draft_n": best, "tok_s": results, "date": time.strftime("%Y-%m-%d"), "gpu": hw.gpu,
             "elapsed_s": round(time.time() - t_start)}
 
 
@@ -1089,7 +1120,7 @@ def main(argv=None):
     calib = None if (args.calibrate or args.no_calibrate) else load_calib(key)
     plan = choose_flags(hw, m, args, calib)
     state = ("disabled (--no-calibrate)" if args.no_calibrate else
-             f"cached ({calib['date']}, key {key}): draft n_max={calib.get('draft_n')}" if calib else
+             f"cached ({calib['date']}, key {key}): " + ("no drafts" if calib.get("draft_n") == 0 else f"draft n_max={calib.get('draft_n')}") if calib else
              f"will run on first start (key {key})" if plan.draft_n else
              "nothing to calibrate for this plan (no switchable candidates)")
     mk = lambda pl: build_command(hw, args, pl)
@@ -1105,7 +1136,7 @@ def main(argv=None):
         res = calibrate(hw, m, args, plan, mk)
         if res:
             save_calib(key, res)
-            say(f"calibration saved to {CACHE_DIR}/{key}.json: best draft n_max={res['draft_n']}")
+            say(f"calibration saved to {CACHE_DIR}/{key}.json: best " + ("without drafts" if res["draft_n"] == 0 else f"draft n_max={res['draft_n']}"))
             plan = choose_flags(hw, m, args, res)
             argv_, env = mk(plan)
     say("== Launching ==")

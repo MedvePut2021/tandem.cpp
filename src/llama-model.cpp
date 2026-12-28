@@ -2526,7 +2526,8 @@ void llama_model_base::load_tensors_mtp_chain() {
     ggml_set_name(mtp_chain_tok, "mtp_chain.tok");
     ggml_set_name(mtp_chain_h,   "mtp_chain.h");
     ggml_set_name(mtp_chain_out, "mtp_chain.out");
-    ggml_backend_buffer_ptr buf { ggml_backend_alloc_ctx_tensors_from_buft(ctx.get(), ggml_backend_buffer_get_type(output->buffer)) };
+    ggml_backend_buffer_ptr buf { ggml_backend_alloc_ctx_tensors_from_buft(ctx.get(),
+        ggml_backend_buffer_get_type(layers[il].nextn.eh_proj->buffer)) }; // with the MTP layer: with a draft vocabulary the full head is in host memory
     if (!buf) {
         throw std::runtime_error("LLAMA_MTP_CHAIN: cannot allocate the chain buffers");
     }

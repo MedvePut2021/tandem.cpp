@@ -3,6 +3,47 @@
 Each release's notes as they were written then; numbers are from that release's build and date. Current numbers are in the
 [README](README.md), older comparison tables in [docs/results.md](docs/results.md).
 
+## Unreleased
+
+- **Qwen4-35B decodes faster when its experts do not fit in VRAM** (NVIDIA, RTX 20 series or the same generation and newer, RAM that
+  holds the experts). The GPU no longer stops at every layer to ask which experts are cached, the context's memory is used by the
+  cache until the context needs it, and a long prompt's evicted experts come back after it. UD-Q4_K_XL, GSM8K, with / without
+  the MTP head: 5070 Ti 16 GB 254 -> 273 / 144 -> 150 tok/s, 5060 Ti 16 GB 157 -> 177 / 87 -> 91, 5060 Ti held to 6 GB 55 -> 69 /
+  55 -> 61. `LLAMA_MOE_ZERO_SPLIT=0` turns it off.
+- **Qwen4-35B prompts start sooner.** NVIDIA cards run a long prompt layer by layer, so each expert crosses the PCIe link once
+  per prompt; the MTP head reads the prompt without extra copies; a step of the n-gram table layer is cheaper (all cards).
+  16k-token prompt, first token: 5070 Ti 3.6 -> 3.0 s, 5060 Ti (PCIe 4.0 x4) 6.8 -> 5.8 s, RTX 5090 1.8 -> 1.6 s, RX 7900 XTX 8.5 -> 7.7 s.
+  Setting `-b` or `-ub` keeps the old order; so does `LLAMA_LAYER_MAJOR=0`.
+- **Qwen4-35B on 6 GB cards: long prompts start 3 to 7 times sooner** (NVIDIA, RTX 20 series or the same generation and newer, any RAM
+  size). `tandem-server` no longer sets `-ub 256` there: prompts run layer by layer in memory borrowed from the expert cache.
+  16k-token prompt with the MTP head, first token: 5060 Ti held to 6 GB, UD-Q4_K_XL: 128 GB of RAM 61 -> 12.5 s, 24 GB 61 -> 13-17,
+  16 GB 69 -> 10; 5070 Ti held to 6 GB, UD-IQ3_XXS, 16 GB 26 -> 5-7 s. `TANDEM_PROMPT6=0` restores the old plan.
+- **Qwen4-35B with little RAM.** When the experts would only just fit in the page cache, they were evicted and read again all the time
+  (UD-Q4_K_XL with 20-22 GB of RAM on a 6 GB card: 11 tok/s after a long prompt); the expert cache now keeps its own copy there: 40-65
+  tok/s. 16 GB card with 24 GB of RAM: 16k-token prompts start in 5 s (was 10-13).
+- **Fix: short follow-up turns took 5-20 s on small cards with little RAM** (9 to 32 new tokens read whole layers from the SSD): under 1 s.
+- **Fix: generation could stall for seconds on Linux with an NVIDIA card when the experts fill much of the RAM.** CUDA's own pinned memory is
+  shared memory, which the kernel kept trying to move once free memory was fragmented. Large pinned buffers are now private memory,
+  in huge pages where there is room. UD-Q4_K_XL with the MTP head, 5070 Ti and 64 GB of RAM: held to 6 GB 70 -> 77 tok/s, to 8 GB 103-107 -> 113.
+  `GGML_CUDA_HOST_ANON=0` restores the old allocation.
+- **Qwen4-35B with the MTP head on 6 GB cards: +15% on top of that** (5070 Ti held to 6 GB 78 -> 90 tok/s, 5060 Ti 74 -> 80). The head now takes the
+  place of the model's own MTP layer when it loads, so its experts use the expert cache; before, they ran on the CPU. `LLAMA_MTP_GRAFT=0` turns it off.
+- **Qwen4-35B on cards up to 8 GB: the token embedding stays in RAM**, 273 MiB more expert cache: 8 GB +8%.
+- **Fewer cache swaps on small cards with drafts**: 6 GB +6%, 8 GB +9% tok/s (5060 Ti held to that size).
+- **Fix: a crash with `LLAMA_KV_ONDEMAND` and `LLAMA_MOE_VRAM_FREQ` together** (uploads into memory given to the KV cache).
+- **The launcher's first-run calibration also tries no drafts**, for every model, and keeps the faster setup. Qwen4-35B
+  calibrates too (it always used 3 drafts). On a 6 GB card at long contexts the MTP head left no memory for the expert cache
+  (Reddit report: 3060 Laptop 6 GB + 24 GB RAM, 64k context). With the reporter's llama-benchy test (6 GB + 24 GB, 2048-token
+  prompt and 512 tokens after 32k of context): 37 tok/s with the head, 85 without, llama.cpp 41. At 16k the head wins (GTX 1070
+  held to 6 GB: 41.7 vs 31.7). `tandem-server` on its own uses the head on 6 GB cards only up to `-c 32768`.
+- Qwen4-35B: the 4 GB rules (`-c 8192`, no head) now start below 5.5 GiB instead of 6: 6 GB laptop cards report a little under 6.
+- **The model's own MTP layer drafts as fast as the separate head.** Its experts were kept in RAM with the other experts
+  (`-cmoe`), and the draft ran them there 3 times per token; they now stay on the GPU like the head's. Qwen4-35B, same weights:
+  16 GB card 220 vs head 224 tok/s (was 169), 8 GB 111 vs 111 (was 69). `LLAMA_MTP_EXPS_GPU=0` restores the old placement.
+  A separate head file (`-md`) keeps its `-otd` placement (small cards: `-otd _exps=CPU`).
+- `tandem-server`: an `-ot` that does not touch expert tensors (say `-ot ^token_embd\.weight=CPU`) no longer turns off the
+  expert cache. Before, any `-ot` did, so on a small card all experts went to the GPU and loading failed.
+
 ## v0.7.3 (2026-12-18)
 
 - **New: `tandem-server`.** The same server as `llama-server` and the same flags, with tandem.cpp's defaults: it reads the

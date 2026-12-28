@@ -10,6 +10,19 @@
 #include <cmath>
 #include <cstring>
 #include <limits>
+#include <mutex>
+
+// LLAMA_KV_ONDEMAND: the KV caches whose pages are mapped on demand (llama_kv_od_prepare)
+// the cells a graph reads are padded to a multiple of this, so that graphs are reused while a chat grows. LLAMA_KV_N_PAD=N (tandem-server: 2048 on small cards,
+// default 256, multiples of 256): with drafts of varying length every batch size needs its own graph per window.
+// KV on demand maps these cells (the same step)
+static uint32_t lc_kv_n_pad() {
+    static const uint32_t v = getenv("LLAMA_KV_N_PAD") ? std::max(256, atoi(getenv("LLAMA_KV_N_PAD")))/256*256 : 256;
+    return v;
+}
+
+static std::mutex                     g_kv_od_mtx;
+static std::vector<llama_kv_cache *>  g_kv_od_list;
 #include <map>
 #include <stdexcept>
 #include <unordered_map>
@@ -274,7 +287,21 @@ llama_kv_cache::llama_kv_cache(
     }
 
     // allocate the tensors and initialize the buffers to avoid NaNs in the padding
+    // (not static: a no-alloc fit probe comes before the context that sets it)
+    const bool kv_od = getenv("LLAMA_KV_ONDEMAND") && atoi(getenv("LLAMA_KV_ONDEMAND")) != 0;
     for (auto & [buft, ctx] : ctx_map) {
+        if (kv_od && !no_alloc && n_stream == 1 && ctx_map.size() == 1 && od_alloc(ctx.get(), buft)) {
+            ctxs_bufs.bufs.emplace_back(std::move(ctx), ggml_backend_buffer_ptr(od_buf));
+            {
+                std::lock_guard<std::mutex> lk(g_kv_od_mtx);
+                g_kv_od_list.push_back(this);
+            }
+            size_t mapped = 0;
+            for (const auto & o : od_t) mapped += o.mapped;
+            LLAMA_LOG_INFO("%s: %10s KV buffer size = %8.2f MiB reserved, %.2f MiB mapped (LLAMA_KV_ONDEMAND: pages mapped as the cells are reached)\n",
+                __func__, ggml_backend_buffer_name(od_buf), ggml_backend_buffer_get_size(od_buf)/1024.0/1024.0, mapped/1024.0/1024.0);
+            continue;
+        }
         ggml_backend_buffer_t buf = ctxs_bufs.emplace(std::move(ctx), buft, "kv cache");
 
         LLAMA_LOG_INFO("%s: %10s KV buffer size = %8.2f MiB\n", __func__, ggml_backend_buffer_name(buf), ggml_backend_buffer_get_size(buf)/1024.0/1024.0);
@@ -429,9 +456,181 @@ void llama_kv_cache::clear(bool data) {
 
     if (data) {
         for (auto & [_, buf] : ctxs_bufs) {
+            if (buf.get() == od_buf) {
+                od_zero_mapped();   // the unmapped pages must not be touched
+                continue;
+            }
             ggml_backend_buffer_clear(buf.get(), 0);
         }
     }
+}
+
+std::function<size_t(size_t)> & llama_kv_vram_give() {
+    static std::function<size_t(size_t)> fn;
+    return fn;
+}
+
+void llama_kv_od_prepare(uint32_t n_tokens) {
+    std::lock_guard<std::mutex> lk(g_kv_od_mtx);
+    for (llama_kv_cache * c : g_kv_od_list) {
+        c->od_prepare(n_tokens);
+    }
+}
+
+llama_kv_cache::~llama_kv_cache() {
+    if (od_buf != nullptr) {
+        std::lock_guard<std::mutex> lk(g_kv_od_mtx);
+        g_kv_od_list.erase(std::remove(g_kv_od_list.begin(), g_kv_od_list.end(), this), g_kv_od_list.end());
+    }
+}
+
+void llama_kv_cache::od_prepare(uint32_t n_tokens) {
+    if (od_buf == nullptr) {
+        return;
+    }
+    uint32_t used = 1;
+    for (const auto & c : v_cells) {
+        used = std::max(used, c.used_max_p1());
+    }
+    od_ensure(GGML_PAD(std::min<uint32_t>(get_size(), used + n_tokens), lc_kv_n_pad()));
+}
+
+std::function<size_t(size_t)> & llama_kv_vram_take() {
+    static std::function<size_t(size_t)> fn;
+    return fn;
+}
+
+void llama_kv_cache::od_trim(uint32_t n_cells) {
+    if (od_buf == nullptr) {
+        return;
+    }
+    n_cells = std::min(n_cells, get_size());
+    std::vector<size_t> want(od_t.size());
+    size_t freed = 0;
+    for (size_t i = 0; i < od_t.size(); ++i) {
+        want[i] = std::min(od_t[i].full, GGML_PAD((size_t) n_cells*od_t[i].t->nb[1], od_chunk));
+        freed  += od_t[i].mapped > want[i] ? od_t[i].mapped - want[i] : 0;
+    }
+    if (freed < ((size_t) 64 << 20)) {
+        return;
+    }
+    const int64_t t0 = ggml_time_us();
+    size_t mapped = 0;
+    for (size_t i = 0; i < od_t.size(); ++i) {
+        auto & o = od_t[i];
+        if (o.mapped > want[i]) {
+            od_remap(od_buf, o.off + want[i], o.mapped - want[i], false);
+            o.mapped = want[i];
+        }
+        mapped += o.mapped;
+    }
+    od_cells = n_cells;
+    const size_t took = llama_kv_vram_take() ? llama_kv_vram_take()(freed) : 0;
+    LLAMA_LOG_INFO("%s: KV on demand: trimmed to %u cells, %.0f MiB mapped (-%.0f MiB, the expert cache took %.0f) in %.1f ms\n",
+        __func__, n_cells, mapped/1048576.0, freed/1048576.0, took/1048576.0, (ggml_time_us() - t0)/1000.0);
+}
+
+bool llama_kv_cache::od_alloc(ggml_context * ctx, ggml_backend_buffer_type_t buft) {
+    ggml_backend_dev_t dev = ggml_backend_buft_get_device(buft);
+    if (dev == nullptr || ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_GPU) {
+        return false;
+    }
+    ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(dev);
+    auto fchunk = (size_t (*)(ggml_backend_buffer_type_t)) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_vmm_chunk");
+    auto falloc = (ggml_backend_buffer_t (*)(ggml_backend_buffer_type_t, size_t)) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_vmm_buffer_alloc");
+    od_remap = (size_t (*)(ggml_backend_buffer_t, size_t, size_t, bool)) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_vmm_buffer_remap");
+    const size_t chunk = fchunk ? fchunk(buft) : 0;
+    if (chunk == 0 || falloc == nullptr || od_remap == nullptr) {
+        return false;
+    }
+    std::vector<od_tensor> place;
+    size_t off = 0;
+    for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
+        if (t->view_src != nullptr) {
+            continue;
+        }
+        const size_t full = GGML_PAD(ggml_backend_buft_get_alloc_size(buft, t), chunk);
+        place.push_back({ t, off, full, full });
+        off += full;
+    }
+    if (off == 0) {
+        return false;
+    }
+    ggml_backend_buffer_t buf = falloc(buft, off);   // maps everything: the expert cache is not allocated yet
+    if (buf == nullptr) {
+        return false;
+    }
+    uint8_t * base = (uint8_t *) ggml_backend_buffer_get_base(buf);
+    for (const auto & o : place) {
+        GGML_ASSERT(ggml_backend_tensor_alloc(buf, o.t, base + o.off) == GGML_STATUS_SUCCESS);
+    }
+    for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
+        if (t->view_src != nullptr) {
+            GGML_ASSERT(ggml_backend_view_init(t) == GGML_STATUS_SUCCESS);
+        }
+    }
+    od_buf   = buf;
+    od_chunk = chunk;
+    od_t     = place;
+    // keep the first 256 cells (one KV pad) of each tensor, give the rest back before the expert cache measures the free memory
+    for (auto & o : od_t) {
+        const size_t want = std::min(o.full, GGML_PAD((size_t) lc_kv_n_pad()*o.t->nb[1], chunk));
+        if (want < o.full) {
+            od_remap(od_buf, o.off + want, o.full - want, false);
+        }
+        o.mapped = want;
+    }
+    od_cells = 256;
+    od_zero_mapped();
+    return true;
+}
+
+void llama_kv_cache::od_zero_mapped() {
+    for (const auto & o : od_t) {
+        const size_t n = std::min(o.mapped, ggml_nbytes(o.t));
+        if (n > 0) {
+            ggml_backend_tensor_memset(o.t, 0, 0, n);
+        }
+    }
+}
+
+void llama_kv_cache::od_ensure(uint32_t n_cells) {
+    if (od_buf == nullptr || n_cells <= od_cells) {
+        return;
+    }
+    n_cells = std::min(n_cells, get_size());
+    std::vector<size_t> want(od_t.size());
+    size_t delta = 0;
+    for (size_t i = 0; i < od_t.size(); ++i) {
+        want[i] = std::min(od_t[i].full, GGML_PAD((size_t) n_cells*od_t[i].t->nb[1], od_chunk));
+        delta  += want[i] > od_t[i].mapped ? want[i] - od_t[i].mapped : 0;
+    }
+    if (delta > 0) {
+        const int64_t t0 = ggml_time_us();
+        size_t freed = 0;
+        if (llama_kv_vram_give()) {
+            freed = llama_kv_vram_give()(delta);
+        }
+        size_t mapped = 0, full = 0;
+        for (size_t i = 0; i < od_t.size(); ++i) {
+            auto & o = od_t[i];
+            if (want[i] > o.mapped) {
+                if (od_remap(od_buf, o.off + o.mapped, want[i] - o.mapped, true) == 0) {
+                    throw std::runtime_error("KV on demand: the KV cache could not map more pages (VRAM)");
+                }
+                const size_t nb = ggml_nbytes(o.t);
+                if (o.mapped < nb) {
+                    ggml_backend_tensor_memset(o.t, 0, o.mapped, std::min(want[i], nb) - o.mapped);
+                }
+                o.mapped = want[i];
+            }
+            mapped += o.mapped;
+            full   += o.full;
+        }
+        LLAMA_LOG_INFO("%s: KV on demand: %u of %u cells, %.0f of %.0f MiB mapped (+%.0f MiB, the expert cache gave %.0f) in %.1f ms\n",
+            __func__, n_cells, get_size(), mapped/1048576.0, full/1048576.0, delta/1048576.0, freed/1048576.0, (ggml_time_us() - t0)/1000.0);
+    }
+    od_cells = n_cells;
 }
 
 bool llama_kv_cache::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1) {
@@ -1239,9 +1438,46 @@ void llama_kv_cache::apply_ubatch(const slot_info & sinfo, const llama_ubatch & 
 
         head = sinfo.idxs[s].back() + 1;
     }
+
+    // KV on demand: the graph reads up to get_n_kv() cells (the used cells padded to 256) and writes this ubatch's cells below them
+    if (od_buf != nullptr) {
+        uint32_t used = 1;
+        for (const auto & c : v_cells) {
+            used = std::max(used, c.used_max_p1());
+        }
+        // a new request (its first ubatch starts at position 0; draft rollbacks never go back that far; Qwen4's hybrid memory
+        // applies each ubatch twice: a repeated position-0 ubatch is the same start). The trim keeps the larger of the last two
+        // requests' peaks (PolyStrata's rule: switching between two chats does not remap) and runs at the request's first decode
+        // step, when its prompt is in (at its start its size is unknown: a long prompt after two short ones trimmed, then regrew)
+        const bool start  = ubatch.n_tokens > 0 && ubatch.pos != nullptr && ubatch.pos[0] == 0;
+        const bool repeat = start && od_in_start;
+        od_in_start = start;
+        if (start && !repeat) {
+            static const bool od_dbg = getenv("LLAMA_KV_ONDEMAND_DEBUG") != nullptr;
+            if (od_dbg) {
+                LLAMA_LOG_INFO("%s: KV on demand: request start (%s): ubatch %u tokens, used %u, peaks %u -> %u\n", __func__,
+                    od_t.empty() ? "?" : od_t[0].t->name, ubatch.n_tokens, used, od_peak_prev, od_peak_cur);
+            }
+            od_peak_prev = od_peak_cur;
+            od_peak_cur  = 0;
+            od_trim_due  = true;
+        }
+        od_last_used = used;
+        const uint32_t need = GGML_PAD(used, lc_kv_n_pad());
+        od_peak_cur = std::max(od_peak_cur, need);
+        if (od_trim_due && !start && ubatch.n_tokens <= 8) {
+            od_trim_due = false;
+            od_trim(std::max(od_peak_prev, od_peak_cur));
+        }
+        od_ensure(need);
+    }
 }
 
 bool llama_kv_cache::get_can_shift() const {
+    // KV on demand: a K-shift rewrites every cell, the unmapped ones too
+    if (od_buf != nullptr) {
+        return false;
+    }
     // Step35 uses per-layer RoPE dims; K-shift assumes a single global n_rot.
     if (model.arch == LLM_ARCH_STEP35) {
         return false;
@@ -1318,7 +1554,7 @@ uint32_t llama_kv_cache::get_n_kv(const slot_info & sinfo) const {
 
     // pad the n_kv value so that the graph remains constant across batches and can be reused
     // note: this also helps some backends with performance (f.ex https://github.com/ggml-org/llama.cpp/pull/16812#issuecomment-3455112220)
-    const uint32_t n_pad = 256;
+    const uint32_t n_pad = lc_kv_n_pad();
 
     for (uint32_t s = 0; s < sinfo.n_stream(); ++s) {
         const auto & cells = v_cells[sinfo.strm[s]];
@@ -1401,7 +1637,7 @@ uint32_t llama_kv_cache::get_n_kv_rows(const llama_ubatch & ubatch) const {
 
     const auto & cells = v_cells[0];
 
-    const uint32_t n_pad_cur = 256;
+    const uint32_t n_pad_cur = lc_kv_n_pad();
 
     uint32_t n_max = 0;
 

@@ -169,9 +169,10 @@ tandem-server -m models/UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf 
 Recent Qwen4 GGUFs also contain an MTP layer of their own; the separate head drafts faster in tandem.cpp, so the launcher
 still fetches it (`--draft gguf` uses the built-in layer).
 
-On a card under 6 GB both leave the MTP head out unless you ask for it. On 4 GB it does not pay: unsloth's Q8_0 head runs out
-of memory, and a smaller Q4_0 head ran at 48.2 tok/s against 52.7 without it (its VRAM does more as expert cache). On a card
-with a little more room, try `-md` with tandem-server (it then keeps the head's experts in RAM) or `--draft` with the launcher.
+On a 6 GB card the head helps at short contexts (GTX 1070 at 16k: 41.7 vs 31.7 tok/s) and hurts at long ones, where it and the
+KV leave no room for the expert cache (64k: 37 vs 85). The launcher measures both on its first run and keeps the faster;
+tandem-server uses the head on 6 GB only up to `-c 32768`. On 4 GB both leave it out (unsloth's Q8_0 head runs out of memory;
+a smaller one ran at 48.2 vs 52.7 tok/s without). To try it anyway: `-md` with tandem-server or `--draft` with the launcher.
 
 Qwen3.8-Flash-Next (IQ3_S, 78 GiB, two files) with its MTP head (Q4_K, a separate GGUF):
 
