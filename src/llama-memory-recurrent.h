@@ -81,6 +81,17 @@ public:
     // deferred commit: keep one state plane plus the inputs of the last ubatch, replay the accepted part in the next ubatch
     bool rs_replay = false;
 
+    // set_rs_tail: a decode's last ubatch, when longer than the pending rows, still leaves its last rs_tail tokens pending
+    uint32_t rs_tail = 0;
+    // the pending tail of the ubatch find_slot places (the context sets rs_tail_ok for the last ubatch only)
+    bool     rs_tail_ok  = false;
+    uint32_t rs_tail_cur = 0;
+    // set_rs_write_back
+    uint32_t write_back = 0;
+
+    bool set_rs_tail(uint32_t n) override;
+    bool set_rs_write_back(llama_seq_id seq_id, uint32_t n) override;
+
     void set_rs_idx(llama_seq_id seq_id, uint32_t idx);
 
     // computed before each graph build
@@ -211,6 +222,7 @@ public:
     bool     get_rs_replay() const;
     bool     get_rs_snapshots() const; // rollback keeps per-seq snapshots: the states are never in place
     uint32_t get_rs_rep(int i) const; // pending tokens replayed by ubatch seq i
+    uint32_t get_rs_tail() const;     // last tokens a long ubatch leaves pending (0: commits them all)
 
 private:
     const llama_memory_status status;
@@ -222,6 +234,7 @@ private:
     struct lm_snap {
         uint32_t head = 0, n = 0;
         int32_t  rs_z = -1;
+        uint32_t rs_tail = 0;
         std::vector<int32_t>  src0;
         std::vector<uint32_t> rs_rep; // rs_replay: the pending tokens each cell replays in this ubatch (find_slot sets them)
         std::vector<uint32_t> rs_idx;

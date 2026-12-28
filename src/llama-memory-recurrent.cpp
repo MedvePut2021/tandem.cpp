@@ -459,6 +459,28 @@ llama_pos llama_memory_recurrent::seq_pos_max(llama_seq_id seq_id) const {
     return result;
 }
 
+bool llama_memory_recurrent::set_rs_tail(uint32_t n) {
+    if (n > 0 && (!rs_replay || n > n_rs_seq + 1)) {
+        return false;
+    }
+    rs_tail = n;
+    return true;
+}
+
+bool llama_memory_recurrent::set_rs_write_back(llama_seq_id seq_id, uint32_t n) {
+    if (n > 0) {
+        if (!rs_replay || is_empty() || seq_id < 0 || (uint32_t) seq_id >= size || cells[seq_id].tail < 0) {
+            return false;
+        }
+        const auto & cell = cells[cells[seq_id].tail];
+        if (cell.seq_id.size() != 1 || cell.rs_max < n || cell.rs_pend < n || cell.pos < (llama_pos) n) {
+            return false;
+        }
+    }
+    write_back = n;
+    return true;
+}
+
 void llama_memory_recurrent::set_rs_idx(llama_seq_id seq_id, uint32_t idx) {
     if (seq_id < 0) {
         std::fill(rs_idx.begin(), rs_idx.end(), 0);
@@ -708,6 +730,9 @@ bool llama_memory_recurrent::find_slot(const llama_ubatch & ubatch) {
         }
     }
 
+    // [TAG_RECURRENT_REPLAY] the graph reads this too (get_rs_tail)
+    rs_tail_cur = rs_tail_ok && rs_tail > 0 && n_seqs == 1 && n_seq_tokens > n_rs_seq + 1 ? rs_tail : 0;
+
     // update the pos of the used seqs
     for (uint32_t s = 0; s < n_seqs; ++s) {
         const uint32_t i = s*n_seq_tokens;
@@ -727,6 +752,9 @@ bool llama_memory_recurrent::find_slot(const llama_ubatch & ubatch) {
             // replay what the last ubatch left pending, then keep this ubatch pending if it can be rolled back
             cell.rs_rep  = cell.src >= 0 ? cell.rs_pend : 0;
             cell.rs_pend = cell.rs_max > 0 ? n_seq_tokens : 0;
+            if (rs_tail_cur > 0) {
+                cell.rs_max = cell.rs_pend = rs_tail_cur;
+            }
         }
         cell.seq_id.clear();
         for (int32_t j = 0; j < ubatch.n_seq_id[i]; ++j) {
@@ -959,7 +987,7 @@ void llama_memory_recurrent::state_write_meta(llama_io_write_i & io, const std::
     for (const auto & range : cell_ranges) {
         for (uint32_t i = range.first; i < range.second; ++i) {
             const auto & cell = cells[i];
-            const llama_pos pos      = cell.pos;
+            const llama_pos pos      = cell.pos - (llama_pos) write_back;
             const uint32_t  n_seq_id = seq_id == -1 ? cell.seq_id.size() : 0;
 
             io.write(&pos,      sizeof(pos));
@@ -972,7 +1000,8 @@ void llama_memory_recurrent::state_write_meta(llama_io_write_i & io, const std::
             }
 
             if (rs_replay) {
-                io.write(&cell.rs_pend, sizeof(cell.rs_pend));
+                const uint32_t n_pend = cell.rs_pend - write_back;
+                io.write(&n_pend, sizeof(n_pend));
             }
         }
     }
@@ -1434,7 +1463,9 @@ bool llama_memory_recurrent_context::apply() {
         return true;
     }
 
+    mem->rs_tail_ok = i_next + 1 == ubatches.size();
     mem->find_slot(ubatches[i_next]);
+    mem->rs_tail_ok = false;
 
     return true;
 }
@@ -1518,6 +1549,10 @@ uint32_t llama_memory_recurrent_context::get_rs_rep(int i) const {
     return is_full ? 0 : mem->cells[i + mem->head].rs_rep;
 }
 
+uint32_t llama_memory_recurrent_context::get_rs_tail() const {
+    return is_full ? 0 : mem->rs_tail_cur;
+}
+
 int32_t llama_memory_recurrent_context::s_copy(int i) const {
     const uint32_t cell_idx = i + mem->head;
     const int32_t  src0     = mem->cells[cell_idx].src0;
@@ -1549,6 +1584,7 @@ bool llama_memory_recurrent_context::lm_save(size_t i) {
     s.head = mem->head;
     s.n    = mem->n;
     s.rs_z = mem->rs_z;
+    s.rs_tail = mem->rs_tail_cur;
     s.src0.resize(s.n);
     s.rs_rep.assign(s.n, 0);
     for (uint32_t j = 0; j < s.n; ++j) {
@@ -1568,6 +1604,7 @@ bool llama_memory_recurrent_context::lm_select(size_t i) {
     mem->head = s.head;
     mem->n    = s.n;
     mem->rs_z = s.rs_z;
+    mem->rs_tail_cur = s.rs_tail;
     for (uint32_t j = 0; j < s.n; ++j) {
         mem->cells[s.head + j].src0   = s.src0[j];
         mem->cells[s.head + j].rs_rep = s.rs_rep[j];

@@ -344,6 +344,7 @@ struct server_slot {
     llama_tokens spec_prompt;
     std::vector<int32_t> spec_i_batch;
     common_prompt_checkpoint spec_ckpt;
+    bool ckpt_tail_due = false; // the prompt's batch has its last checkpoint in it (see ckpt_tail_save)
     bool spec_is_replay = false;
     std::mt19937 spec_synth_rng;
 
@@ -477,6 +478,7 @@ struct server_slot {
         SLT_DBG(*this, "%s", "\n");
 
         spec_is_replay = false;
+        ckpt_tail_due  = false;
 
         last_nl_pos    = 0;
         generated      = {};
@@ -1831,6 +1833,8 @@ private:
             slot.reset();
         }
 
+        ckpt_tail_init();
+
         {
             const char * LLAMA_TRACE = getenv("LLAMA_TRACE");
             trace = LLAMA_TRACE ? atoi(LLAMA_TRACE) : 0;
@@ -3000,8 +3004,41 @@ private:
         return true;
     }
 
+    // the checkpoint shortly before a prompt's end comes out of the prompt's own batch (llama_set_rs_tail): the last tokens are no batch
+    // of their own, and it is saved after the first token went out. LLAMA_SRV_CKPT_TAIL=0: off
+    static constexpr int CKPT_TAIL = 4;
+    bool ckpt_tail = false;
+
+    void ckpt_tail_init() {
+        std::vector<uint8_t> none;
+        ckpt_tail = (!getenv("LLAMA_SRV_CKPT_TAIL") || atoi(getenv("LLAMA_SRV_CKPT_TAIL")) != 0) &&
+            params_base.n_ctx_checkpoints > 0 && params_base.n_parallel == 1 && ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS &&
+            llama_n_rs_seq(ctx_tgt) >= (uint32_t) CKPT_TAIL && common_speculative_get_state_back(spec.get(), -1, CKPT_TAIL, none) &&
+            llama_set_rs_tail(ctx_tgt, CKPT_TAIL);
+        if (ckpt_tail) {
+            SRV_TRC("%s", "prompts run as one batch, their last checkpoint is saved after the first token\n");
+        }
+    }
+
+    // after the first token of a prompt: its checkpoint, then the memory lent to it goes back
+    void ckpt_tail_save(server_slot & slot) {
+        if (!slot.ckpt_tail_due) {
+            return;
+        }
+        slot.ckpt_tail_due = false;
+        LC_PROF("srv.ckpt_tail");
+        auto * mem = llama_get_memory(ctx_tgt);
+        const auto pos_min = llama_memory_seq_pos_min(mem, slot.id);
+        const auto pos_max = llama_memory_seq_pos_max(mem, slot.id);
+        if (pos_min >= CKPT_TAIL) {
+            create_checkpoint(slot, CKPT_TAIL, pos_min - CKPT_TAIL, pos_max - CKPT_TAIL, true);
+        }
+        llama_moe_prompt_done(ctx_tgt);
+    }
+
     // n_tokens_cur: the number of tokens added to the batch for the current slot
-    void create_checkpoint(server_slot & slot, const int64_t n_tokens_cur, llama_pos pos_min, llama_pos pos_max) {
+    // from_tail: the prompt has run as one batch, its state n_tokens_cur tokens before the end is saved (llama_set_rs_tail)
+    void create_checkpoint(server_slot & slot, const int64_t n_tokens_cur, llama_pos pos_min, llama_pos pos_max, bool from_tail = false) {
         const int id_task = slot.task->id;
 
         // evict checkpoints within min-step of a previous checkpoint, unless they were
@@ -3077,10 +3114,20 @@ private:
         //       this is not true for SWA models: https://github.com/ggml-org/llama.cpp/pull/24411#issuecomment-4677983225
         cur.update_pos(slot.prompt.n_tokens() - n_tokens_cur, pos_min, pos_max);
 
-        cur.update_tgt(ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+        if (from_tail) {
+            if (!common_speculative_get_state_back(spec.get(), slot.id, (int32_t) n_tokens_cur, cur.data_spec) ||
+                    !llama_set_rs_write_back(ctx_tgt, slot.id, (uint32_t) n_tokens_cur)) {
+                SLT_WRN(slot, "no context checkpoint: the state %d tokens before the prompt's end is not available\n", (int) n_tokens_cur);
+                return;
+            }
+            cur.update_tgt(ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+            llama_set_rs_write_back(ctx_tgt, slot.id, 0);
+        } else {
+            cur.update_tgt(ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+            // stash the draft's speculative state with the checkpoint
+            common_speculative_get_state(spec.get(), slot.id, cur.data_spec);
+        }
         cur.update_dft(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
-        // stash the draft's speculative state with the checkpoint
-        common_speculative_get_state(spec.get(), slot.id, cur.data_spec);
 
         slot.prompt.checkpoints.push_back(std::move(ckpt));
 
@@ -4853,6 +4900,11 @@ private:
                             bool should_break = false;
                             for (int offset : checkpoint_offsets) {
                                 const int n_last = std::min(n_batch, offset);
+                                if (offset == CKPT_TAIL && ckpt_tail && !input_tokens.has_mtmd && batch.size() - n_tokens_prev > 0 &&
+                                        slot.task->n_tokens() == slot.prompt.n_tokens() + n_last && batch.size() + n_last <= n_batch) {
+                                    slot.ckpt_tail_due = true;   // [TAG_CKPT_TAIL] the state here comes out of this batch
+                                    continue;
+                                }
                                 if (slot.task->n_tokens() == slot.prompt.n_tokens() + n_last) {
                                     should_break = true;
                                     break;
@@ -5290,10 +5342,14 @@ private:
                 populate_token_probs(slot, result, slot.task->params.post_sampling_probs, params_base.special, tok_idx);
             }
 
-            if (!process_token(result, slot)) {
+            const bool more = process_token(result, slot);
+            if (!more) {
                 // release slot because of stop condition
                 slot.print_timings();
                 send_final_response(slot);
+            }
+            ckpt_tail_save(slot);
+            if (!more) {
                 slot.release();
 
                 return;

@@ -2519,6 +2519,11 @@ extern "C" {
             struct ggml_tensor  * n_rep,
             bool                  keep);
 
+    // the state output leaves out the last n_tail tokens (0 < n_tail < n_tokens, one sequence, replay without keep); their attention
+    // scores are computed as usual. The caller keeps their inputs pending, so that the state of an earlier position (a prompt
+    // checkpoint) comes out of the same batch. CPU and CUDA only: op param 3, not checked by the other backends
+    GGML_API void ggml_gated_delta_net_set_tail(struct ggml_tensor * gdn, int32_t n_tail);
+
     // the output packs the attention scores followed by K state snapshots, most-recent first (slot 0 = final state,
     // slot s = state s tokens back). when n_tokens < K only slots 0..n_tokens-1 are written. when n_tokens > K only
     // slot 0 is guaranteed; backends may leave slots 1..K-1 unwritten.

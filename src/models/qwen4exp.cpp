@@ -587,7 +587,11 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
     }
 
     for (int il = lm_il0; il < lm_il1; ++il) {
-        if ((size_t) il < cparams.embeddings_layer_inp.size() && cparams.embeddings_layer_inp[il]) {
+        // DFlash 2 for Qwen4 (RadixArk) was trained on the layer's input after its stream mix, as SGLang and vLLM tap it. The plain mean of the
+        // streams, read before, held 50% of the drafts on GSM8K. LLAMA_HC_TAP_MEAN=1: the old tap
+        static const bool tap_mean = getenv("LLAMA_HC_TAP_MEAN") != nullptr && atoi(getenv("LLAMA_HC_TAP_MEAN")) != 0;
+        const bool tap = (size_t) il < cparams.embeddings_layer_inp.size() && cparams.embeddings_layer_inp[il];
+        if (tap && tap_mean) {
             res->t_layer_inp[il] = hc_stream_mean(ctx0, res_hc);
             cb(res->t_layer_inp[il], "layer_inp", il);
             ggml_build_forward_expand(gf, res->t_layer_inp[il]);
@@ -605,6 +609,12 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
                 model.layers[il].hc_attn_down_inject,
                 il);
         ggml_tensor * cur = attn_mix.cur;
+        if (tap && !tap_mean) {
+            // a copy: the mix itself stays free for the fused kernels
+            res->t_layer_inp[il] = ggml_cont(ctx0, cur);
+            cb(res->t_layer_inp[il], "layer_inp", il);
+            ggml_build_forward_expand(gf, res->t_layer_inp[il]);
+        }
         // LLAMA_DEBUG_NOOPS=k (measurement only): k dependent no-op kernels (scale by 1) on the layer's mixer input, to measure
         // what one more small dependent kernel costs inside the captured decode graph (round time vs k)
         static const int dbg_noops = getenv("LLAMA_DEBUG_NOOPS") ? atoi(getenv("LLAMA_DEBUG_NOOPS")) : 0;

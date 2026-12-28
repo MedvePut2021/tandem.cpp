@@ -268,8 +268,8 @@ static __global__ void __launch_bounds__(256) gcp_prep(const gcp_args a) {
     }
 }
 
-// the concat's columns that others read: the state in front and the last 3 (they become the next state)
-static __global__ void gcp_cat_ends(const float * st, const float * x, float * cat, const int64_t sst, const int64_t sx, const int64_t sc, const int C, const int nt) {
+// the concat's columns that others read: the state in front and the last n_end (they become the next state: 3, more with pending tokens)
+static __global__ void gcp_cat_ends(const float * st, const float * x, float * cat, const int64_t sst, const int64_t sx, const int64_t sc, const int C, const int nt, const int n_end) {
     const int c = blockIdx.x*blockDim.x + threadIdx.x;
     if (c >= C) {
         return;
@@ -277,12 +277,14 @@ static __global__ void gcp_cat_ends(const float * st, const float * x, float * c
 #pragma unroll
     for (int j = 0; j < 3; ++j) {
         cat[j*sc + c] = st[j*sst + c];
-        cat[(nt + j)*sc + c] = x[(nt - 3 + j)*sx + c];
+    }
+    for (int j = 0; j < n_end; ++j) {
+        cat[(nt + 3 - n_end + j)*sc + c] = x[(nt - n_end + j)*sx + c];
     }
 }
 
-void ggml_cuda_gcp_cat(ggml_backend_cuda_context & ctx, const float * st, const float * x, float * cat, int64_t sst, int64_t sx, int64_t sc, int C, int nt) {
-    gcp_cat_ends<<<(C + 255)/256, 256, 0, ctx.stream()>>>(st, x, cat, sst, sx, sc, C, nt);
+void ggml_cuda_gcp_cat(ggml_backend_cuda_context & ctx, const float * st, const float * x, float * cat, int64_t sst, int64_t sx, int64_t sc, int C, int nt, int n_end) {
+    gcp_cat_ends<<<(C + 255)/256, 256, 0, ctx.stream()>>>(st, x, cat, sst, sx, sc, C, nt, n_end);
     CUDA_CHECK(cudaGetLastError());
 }
 

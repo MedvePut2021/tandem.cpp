@@ -70,6 +70,9 @@ struct llama_context {
     bool mtp_chain_enabled() const;
     void mtp_chain_begin(llama_token token, const float * h);
     void mtp_pass_hold(bool hold); // see llama_mtp_pass_hold
+    bool set_rs_tail(uint32_t n);   // see llama_set_rs_tail
+    void moe_prompt_done();         // see llama_moe_prompt_done
+    void moe_flex_back(uint32_t n_tokens); // the lent slots return once the small compute buffers are reserved
     void mtp_pass_ub_restore(uint32_t ub_small);
     void mtp_pass_stream_free();
     bool     mtp_hold    = false;

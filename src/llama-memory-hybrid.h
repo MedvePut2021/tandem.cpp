@@ -61,6 +61,9 @@ public:
 
     void clear(bool data) override;
 
+    bool set_rs_tail(uint32_t n) override;
+    bool set_rs_write_back(llama_seq_id seq_id, uint32_t n) override;
+
     bool seq_rm  (llama_seq_id seq_id,                              llama_pos p0, llama_pos p1) override;
     void seq_cp  (llama_seq_id seq_id_src, llama_seq_id seq_id_dst, llama_pos p0, llama_pos p1) override;
     void seq_keep(llama_seq_id seq_id)                                                          override;

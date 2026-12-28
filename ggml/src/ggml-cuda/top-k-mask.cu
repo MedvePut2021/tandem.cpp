@@ -218,6 +218,14 @@ int ggml_cuda_idx_all_fuse(ggml_backend_cuda_context & ctx, const ggml_cgraph * 
             return 0;
         }
     }
+    // the mask is written while the pools' visibility is read. Unfused, that is last read by the scores, so without the dep of
+    // ggml_cuda_fusion_add_alloc_deps the allocator may put the last sparse layer's mask over it
+    for (const ggml_tensor * t : { pm, blocks, extra }) {
+        const char * a = (const char *) t->data, * b = (const char *) sel->data;
+        if (a < b + ggml_nbytes(sel) && b < a + ggml_nbytes(t)) {
+            return 0;
+        }
+    }
     ggml_cuda_kernel_launch_own(idx_all_mask, ggml_cuda_kernel_launch_params(dim3((unsigned) nt), dim3(CUDA_TOP_K_MASK_BLOCK_SIZE), (size_t) 0, ctx.stream()),
             (const half *) pm->data, (int64_t) (pm->nb[1]/sizeof(half)), (const int32_t *) blocks->data, (const int32_t *) extra->data,
             (int64_t) (extra->nb[1]/sizeof(int32_t)), (half *) sel->data, (int64_t) (sel->nb[1]/sizeof(half)), (int) sel->ne[0], (int) n_pool,

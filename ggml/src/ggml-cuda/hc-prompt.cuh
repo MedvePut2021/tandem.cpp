@@ -27,7 +27,7 @@ struct gcp_args {
     int C, nt, q_heads, k_heads, y_all;
     float eps_q, eps_k, sc_q, sc_k;
 };
-void ggml_cuda_gcp_cat(ggml_backend_cuda_context & ctx, const float * st, const float * x, float * cat, int64_t sst, int64_t sx, int64_t sc, int C, int nt);
+void ggml_cuda_gcp_cat(ggml_backend_cuda_context & ctx, const float * st, const float * x, float * cat, int64_t sst, int64_t sx, int64_t sc, int C, int nt, int n_end);
 void ggml_cuda_gcp_prep(ggml_backend_cuda_context & ctx, gcp_args a, const float * cat);
 void ggml_cuda_gcp_gate(ggml_backend_cuda_context & ctx, const float * o, const float * z, const float * w, const ggml_tensor * w_out, float * dst,
         int64_t so, int64_t sz, int64_t sd, int heads, int nt, float eps);

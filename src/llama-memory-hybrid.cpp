@@ -190,6 +190,14 @@ std::map<ggml_backend_buffer_type_t, size_t> llama_memory_hybrid::memory_breakdo
     return mb;
 }
 
+bool llama_memory_hybrid::set_rs_tail(uint32_t n) {
+    return mem_recr->set_rs_tail(n);
+}
+
+bool llama_memory_hybrid::set_rs_write_back(llama_seq_id seq_id, uint32_t n) {
+    return mem_recr->set_rs_write_back(seq_id, n);
+}
+
 void llama_memory_hybrid::state_write(llama_io_write_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) const {
     mem_attn->state_write(io, seq_id, flags);
     mem_recr->state_write(io, seq_id, flags);

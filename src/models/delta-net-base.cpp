@@ -184,7 +184,8 @@ ggml_tensor * llm_build_delta_net_base::build_conv_state_replay(
     cb(conv_input, "conv_input", il);
 
     // keep: the new tokens stay pending behind the committed window, else commit the last n_conv columns
-    const int64_t n_dst = rs_replay_keep(cparams, n_seq_tokens) ? n_conv + n_seq_tokens : n_conv;
+    // (the window before the pending tail, then the tail, when a long ubatch leaves one)
+    const int64_t n_dst = rs_replay_keep(cparams, n_seq_tokens) ? n_conv + n_seq_tokens : n_conv + inp->rs_tail;
 
     ggml_tensor * tail = ggml_view_3d(ctx0, cols, channels, n_dst, n_seqs, cols->nb[1], cols->nb[2],
             (n_conv + n_seq_tokens - n_dst)*cols->nb[1]);
@@ -247,12 +248,13 @@ ggml_tensor * llm_build_delta_net_base::build_recurrent_attn_replay(
 
     ggml_tensor * state_dst = ggml_view_2d(ctx0, ssm_states_all, hparams.n_embd_s(), n_seqs, ssm_states_all->nb[1], kv_head*row_size);
 
-    // store the inputs of the new tokens as pending; only used when keep, a longer ubatch stores its first n_pend tokens
+    // store the inputs of the new tokens as pending; only used when keep, a longer ubatch stores its pending tail, or its first n_pend tokens
     const auto store_inputs = [&]() {
-        const int64_t n_st = std::min(n_seq_tokens, n_pend);
+        const int64_t n_st = inp->rs_tail > 0 ? inp->rs_tail : std::min(n_seq_tokens, n_pend);
+        const int64_t t_st = inp->rs_tail > 0 ? n_seq_tokens - n_st : 0;
 
         const auto store = [&](ggml_tensor * x, ggml_tensor * c, int64_t t0) {
-            ggml_tensor * x_st = ggml_view_4d(ctx0, x, x->ne[0], x->ne[1], n_st, n_seqs, x->nb[1], x->nb[2], x->nb[3], 0);
+            ggml_tensor * x_st = ggml_view_4d(ctx0, x, x->ne[0], x->ne[1], n_st, n_seqs, x->nb[1], x->nb[2], x->nb[3], t_st*x->nb[2]);
             ggml_tensor * dst  = ggml_view_4d(ctx0, c, x->ne[0], x->ne[1], n_st, n_seqs, c->nb[1], c->nb[2], c->nb[3],
                     kv_head*c->nb[3] + t0*c->nb[2]);
             ggml_build_forward_expand(gf, ggml_cpy(ctx0, x_st, dst));
@@ -266,6 +268,9 @@ ggml_tensor * llm_build_delta_net_base::build_recurrent_attn_replay(
 
     // the gdn op replays the kept pending tokens, then runs the new tokens
     ggml_tensor * result = ggml_gated_delta_net_ext(ctx0, q, k, v, g, b, s, pk, pv, pgb, inp->rep_n, keep);
+    if (inp->rs_tail > 0) {
+        ggml_gated_delta_net_set_tail(result, (int32_t) inp->rs_tail);
+    }
 
     ggml_tensor * output = ggml_view_4d(ctx0, result, S_v, H_v, n_seq_tokens, n_seqs,
             ggml_row_size(result->type, S_v),

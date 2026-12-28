@@ -216,6 +216,10 @@ struct common_speculative_impl {
     // (optional) serialize/restore per-seq internal state (e.g. eagle3's deferred boundary).
     virtual bool get_state(llama_seq_id /*seq_id*/, std::vector<uint8_t> & /*data*/) const { return false; }
     virtual void set_state(llama_seq_id /*seq_id*/, const std::vector<uint8_t> & /*data*/) {}
+
+    // see common_speculative_get_state_back; an implementation with a state overrides both
+    virtual bool has_state() const { return false; }
+    virtual bool get_state_back(llama_seq_id /*seq_id*/, int32_t /*n_back*/, std::vector<uint8_t> & /*data*/) const { return false; }
 };
 
 struct common_speculative_impl_draft_simple : public common_speculative_impl {
@@ -945,6 +949,8 @@ struct common_speculative_impl_draft_eagle3 : public common_speculative_impl {
         const llama_model * model_tgt = llama_get_model(params.ctx_tgt);
         return llama_model_is_recurrent(model_tgt) || llama_model_is_hybrid(model_tgt);
     }
+
+    bool has_state() const override { return true; }
 
     bool get_state(llama_seq_id seq_id, std::vector<uint8_t> & data) const override {
         if (!need_boundary_stash()) {
@@ -1732,6 +1738,11 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
             std::vector<float>   probs;
             std::vector<int32_t> sorted_idx;
 
+            // LLAMA_DFLASH_CUM=<th>: the block ends where the chance that all its drafts hold falls below th (LLAMA_MTP_CUM's rule).
+            // Decided on the selector's top probability, never on the token drawn, so sampled output stays unbiased
+            static const float cum_th = getenv("LLAMA_DFLASH_CUM") ? (float) atof(getenv("LLAMA_DFLASH_CUM")) : 0.0f;
+            float cum = 1.0f;
+
             int32_t predecessor = 0;
             for (int32_t i = 1; i < n_block_tokens; ++i) {
                 const float * row = lattice + (size_t) (beg + i) * n_embd_dec;
@@ -1740,7 +1751,7 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
 
                 predecessor = (int32_t) std::distance(scores,
                         std::max_element(scores, scores + top_k));
-                if (params.p_min > 0.0f || sample) {
+                if (params.p_min > 0.0f || cum_th > 0.0f || sample) {
                     // softmax(scores / temp) at the argmax, i.e. 1 / sum(exp((s_k - s_max) / temp))
                     probs.resize(top_k);
                     float sum = 0.0f;
@@ -1749,6 +1760,10 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
                         sum += probs[k];
                     }
                     if (1.0f / sum < params.p_min) {
+                        break;
+                    }
+                    cum *= 1.0f / sum;
+                    if (cum < cum_th && i > 1) {
                         break;
                     }
                     for (int32_t k = 0; k < top_k; ++k) {
@@ -2000,6 +2015,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
     // the last row of a prompt batch that was not waited for: read into pending_h before anything uses that
     const float * pend_ref = nullptr;
     int64_t       pend_gen = 0;
+    int32_t       last_batch_n = 0; // tokens of the last process() batch
     void resolve_pending() {
         if (!pend_ref) { return; }
         const int64_t gen = llama_get_embeddings_nextn_gen(params.ctx_tgt);
@@ -2251,6 +2267,8 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
 
         const size_t row_bytes = (size_t) n_embd * sizeof(float);
         resolve_pending();
+
+        last_batch_n = n_tokens;
 
         // LLAMA_MTP_PROMPT_NOW (default 1; 0: stash as before): a prompt batch (more tokens than the draft's ubatch) is not stashed: the draft
         // decodes it now, straight from the target's host rows. The stash copied every row (~10 KB a token, 166 ms for 16k
@@ -2855,6 +2873,30 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             st.pos.resize(keep);
             st.h.resize(keep*n_embd);
         }
+    }
+
+    bool has_state() const override { return true; }
+
+    bool get_state_back(llama_seq_id seq_id, int32_t n_back, std::vector<uint8_t> & data) const override {
+        if (n_seq != 1 || is_mem_shared || dev_rows) {
+            return false;
+        }
+        if (seq_id < 0) {
+            return true;
+        }
+        const int32_t row = last_batch_n - 1 - n_back;
+        if (row < 0) {
+            return false;
+        }
+        // every row of the last target batch is still in the target's host buffer (its next decode overwrites them)
+        llama_synchronize(params.ctx_tgt);
+        const float * h = llama_get_embeddings_nextn_ith(params.ctx_tgt, row);
+        if (h == nullptr) {
+            return false;
+        }
+        data.resize((size_t) n_embd * sizeof(float));
+        std::memcpy(data.data(), h, data.size());
+        return true;
     }
 
     bool get_state(llama_seq_id seq_id, std::vector<uint8_t> & data) const override {
@@ -4136,6 +4178,22 @@ bool common_speculative_get_state(common_speculative * spec, llama_seq_id seq_id
     }
 
     return false;
+}
+
+bool common_speculative_get_state_back(common_speculative * spec, llama_seq_id seq_id, int32_t n_back, std::vector<uint8_t> & data) {
+    data.clear();
+    if (spec == nullptr) {
+        return true;
+    }
+
+    // as common_speculative_get_state(): the first implementation with a state
+    for (auto & impl : spec->impls) {
+        if (impl->has_state()) {
+            return impl->get_state_back(seq_id, n_back, data);
+        }
+    }
+
+    return true;
 }
 
 void common_speculative_set_state(common_speculative * spec, llama_seq_id seq_id, const std::vector<uint8_t> & data) {

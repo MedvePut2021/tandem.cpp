@@ -2027,7 +2027,8 @@ struct llama_moe_cache::impl {
     bool   od_banks = false;              // LLAMA_KV_ONDEMAND: the banks in a VMM buffer, vram_give shrinks pools for the KV cache
     size_t n_od_gives = 0, od_given = 0, n_od_evicted = 0, n_od_moved = 0;
     int32_t lend_ig = -1, lend_keep = 0;     // lend_ig >= 0: lending on (the first lending group)
-    struct lend_grp { int32_t ig; int32_t keep; std::vector<size_t> off; int32_t n_lend = 0; int32_t top = 0; };   // a lending group, its first lent slot, bank offsets; KV on demand: slots lent, end of the lent range
+    struct lend_grp { int32_t ig; int32_t keep; std::vector<size_t> off; int32_t n_lend = 0; int32_t top = 0;   // a lending group, its first lent slot, bank offsets; KV on demand: slots lent, end of the lent range
+                      std::vector<size_t> end; };   // without KV on demand: per bank, the end of its mapped range in the buffer (empty: the whole bank), flex_restore
     std::vector<lend_grp> lend_grps;
     bool    lend_out = false;
     // LLAMA_MOE_LEND_REFILL=1: the experts a lend evicted (keys il*n_expert + e, per lending group) go back into the returned
@@ -7148,7 +7149,7 @@ struct llama_moe_cache::impl {
             group & g = groups[lg.ig];
             for (size_t ip = 0; ip < g.banks.size(); ++ip) {
                 const size_t es = g.banks[ip]->nb[2];
-                const size_t a = (size_t) lg.keep*es, b = od_banks ? g.od_end[ip] : (size_t) g.n_slots*es;
+                const size_t a = (size_t) lg.keep*es, b = od_banks ? g.od_end[ip] : lend_end(lg, ip) - lg.off[ip];
                 if (b > a) {
                     vmm_remap(bank_buf.get(), lg.off[ip] + a, b - a, false);
                 }
@@ -7159,6 +7160,58 @@ struct llama_moe_cache::impl {
         n_flex_back += n_back;
         n_flex_evicted += n_ev;
         flex_us += ggml_time_us() - t0;
+    }
+
+    size_t lend_end(const lend_grp & lg, size_t ip) const {
+        const group & g = groups[lg.ig];
+        return lg.end.empty() ? lg.off[ip] + (size_t) g.n_slots*g.banks[ip]->nb[2] : lg.end[ip];
+    }
+
+    // without KV on demand: what grew since the load (kernels loaded on first use, captured graphs) can leave less free VRAM than the lent slots
+    // need, on a card with a thin margin. The top (empty) slots then stay out of the cache for good, instead of failing every request from here on
+    // (8 GB card + 16 GB of RAM, no drafts, a 16k prompt after 25 questions: 16 MiB short, 2026-12-27)
+    void restore_shrink() {
+        size_t free_b = 0, total_b = 0, need = 0;
+        ggml_backend_dev_memory(ggml_backend_get_device(devices[0].backend), &free_b, &total_b);
+        const size_t chunk = lend_chunk, margin = (size_t) 64 << 20;
+        const auto whole = [&](size_t a, size_t b) { a = GGML_PAD(a, chunk); b = b/chunk*chunk; return b > a ? b - a : 0; };
+        for (const lend_grp & lg : lend_grps) {
+            for (size_t ip = 0; ip < lg.off.size(); ++ip) {
+                need += whole(lg.off[ip] + (size_t) lg.keep*groups[lg.ig].banks[ip]->nb[2], lend_end(lg, ip));
+            }
+        }
+        if (need + margin <= free_b) {
+            return;
+        }
+        const size_t short_b = need + margin - free_b;
+        size_t given = 0;
+        std::vector<size_t> order(lend_grps.size());
+        for (size_t i = 0; i < order.size(); ++i) order[i] = i;
+        std::sort(order.begin(), order.end(), [&](size_t x, size_t y) {
+            return lend_grps[x].top - lend_grps[x].keep > lend_grps[y].top - lend_grps[y].keep; });
+        for (size_t oi = 0; oi < order.size() && given < short_b; ++oi) {
+            lend_grp & lg = lend_grps[order[oi]];
+            group & g = groups[lg.ig];
+            for (size_t ip = lg.end.size(); ip < lg.off.size(); ++ip) {
+                lg.end.push_back((lg.off[ip] + (size_t) g.n_slots*g.banks[ip]->nb[2])/chunk*chunk);
+            }
+            while (given < short_b && lg.top > lg.keep + 1) {
+                const int32_t a = --lg.top;   // lent: empty and unlinked
+                for (size_t ip = 0; ip < lg.off.size(); ++ip) {
+                    // one slot more stays mapped: the MMQ padding past an expert reads the next slot
+                    const size_t lo = std::min(GGML_PAD(lg.off[ip] + (size_t) (a + 1)*g.banks[ip]->nb[2], chunk), lg.end[ip]);
+                    given += lg.end[ip] - lo;
+                    lg.end[ip] = lo;
+                }
+            }
+            g.n_act = lg.top;
+            g.lru.n_live = g.n_act;
+            g.lru.fr_cap = -1;
+        }
+        n_restore_short++;
+        restore_short_bytes += given;
+        LLAMA_LOG_WARN("llama_moe_cache: slot lending: %.0f MiB of the lent slots stay out of the cache (free %.0f MiB, mapping them again needs %.0f + %.0f)\n",
+            given/1048576.0, free_b/1048576.0, need/1048576.0, margin/1048576.0);
     }
 
     void flex_restore() {
@@ -7224,11 +7277,14 @@ struct llama_moe_cache::impl {
                     given/1048576.0, free_b/1048576.0, need/1048576.0);
             }
         }
+        if (!od_banks) {
+            restore_shrink();
+        }
         for (const lend_grp & lg : lend_grps) {
             group & g = groups[lg.ig];
             for (size_t ip = 0; ip < g.banks.size(); ++ip) {
                 const size_t es = g.banks[ip]->nb[2];
-                const size_t off = (size_t) lg.keep*es, end = od_banks ? g.od_end[ip] : (size_t) g.n_slots*es;
+                const size_t off = (size_t) lg.keep*es, end = od_banks ? g.od_end[ip] : lend_end(lg, ip) - lg.off[ip];
                 const size_t sz = end > off ? end - off : 0;
                 if (sz > 0 && vmm_remap(bank_buf.get(), lg.off[ip] + off, sz, true) == 0 && sz >= 2*vmm_chunk_size()) {
                     throw std::runtime_error("MoE cache: the lent slots could not be mapped again after a prompt batch");

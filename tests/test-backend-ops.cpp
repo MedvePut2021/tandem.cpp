@@ -6171,9 +6171,10 @@ struct test_gated_delta_net_replay : public test_case {
     const bool    kda;
     const int64_t n_pend;
     const bool    keep;
+    const int     n_tail;
 
     std::string vars() override {
-        return VARS_TO_STR8(head_count, head_size, n_seq_tokens, n_seqs, v_repeat, kda, n_pend, keep);
+        return VARS_TO_STR9(head_count, head_size, n_seq_tokens, n_seqs, v_repeat, kda, n_pend, keep, n_tail);
     }
 
     double max_nmse_err(ggml_backend_t backend) override {
@@ -6184,9 +6185,9 @@ struct test_gated_delta_net_replay : public test_case {
     }
 
     test_gated_delta_net_replay(int64_t head_count = 4, int64_t head_size = 32, int64_t n_seq_tokens = 4, int64_t n_seqs = 1,
-            int v_repeat = 1, bool kda = false, int64_t n_pend = 4, bool keep = true)
+            int v_repeat = 1, bool kda = false, int64_t n_pend = 4, bool keep = true, int n_tail = 0)
         : head_count(head_count), head_size(head_size), n_seq_tokens(n_seq_tokens), n_seqs(n_seqs),
-          v_repeat(v_repeat), kda(kda), n_pend(n_pend), keep(keep) {}
+          v_repeat(v_repeat), kda(kda), n_pend(n_pend), keep(keep), n_tail(n_tail) {}
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
         const int64_t S   = head_size;
@@ -6218,7 +6219,9 @@ struct test_gated_delta_net_replay : public test_case {
 
         ggml_tensor * pk_tok = ggml_view_4d(ctx, pk, S, H_k, n_pend, n_seqs, pk->nb[1], pk->nb[2], pk->nb[3], 0);
 
-        return ggml_gated_delta_net_ext(ctx, q, k, v, g, beta, state, pk_tok, pv, pgb, n_rep, keep);
+        ggml_tensor * out = ggml_gated_delta_net_ext(ctx, q, k, v, g, beta, state, pk_tok, pv, pgb, n_rep, keep);
+        ggml_gated_delta_net_set_tail(out, n_tail);
+        return out;
     }
 
     void initialize_tensors(ggml_context * ctx) override {
@@ -15924,6 +15927,14 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_gated_delta_net_replay(4, 64,  3, 2, 1, true,  4, keep));
     }
     // Prefill sized to exercise chunked kernels that support replay.
+    // the state without the last tokens (ggml_gated_delta_net_set_tail)
+    test_cases.emplace_back(new test_gated_delta_net_replay( 4,  32,    6, 1, 1, false, 5, false, 4));
+    test_cases.emplace_back(new test_gated_delta_net_replay( 4,  64,    9, 1, 1, true,  5, false, 4));
+    test_cases.emplace_back(new test_gated_delta_net_replay(16, 128,    6, 1, 2, false, 5, false, 4));
+    test_cases.emplace_back(new test_gated_delta_net_replay(16, 128,   40, 1, 2, false, 5, false, 4));
+    test_cases.emplace_back(new test_gated_delta_net_replay(16, 128,  100, 1, 2, false, 5, false, 4));
+    test_cases.emplace_back(new test_gated_delta_net_replay(16, 128,  257, 1, 2, false, 5, false, 4));
+    test_cases.emplace_back(new test_gated_delta_net_replay(16, 128, 2001, 1, 2, false, 5, false, 4));
     test_cases.emplace_back(new test_gated_delta_net_replay(16, 128,   65, 1, 1, false, 4, false));
     test_cases.emplace_back(new test_gated_delta_net_replay(16, 128,  257, 1, 3, false, 4, false));
     test_cases.emplace_back(new test_gated_delta_net_replay(16, 128,  513, 2, 2, false, 8, false));

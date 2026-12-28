@@ -1513,6 +1513,44 @@ void llama_context::moe_flex_step(uint32_t n_tokens) {
     }
 }
 
+void llama_context::moe_flex_back(uint32_t n_tokens) {
+    if (mc && flex_ub > 0 && reserve_ub > 0 && !mc->flex_in()) {
+        // the small compute buffers are back (their reserve freed the large ones): the lent slots too
+        LC_PROF("ctx.decode.flex_restore");
+        mc->flex_restore();
+        lc_od_dbg_free("flex restored", this, (int) cparams.ctx_type, n_tokens);
+    }
+}
+
+void llama_context::moe_prompt_done() {
+    if (!mc || flex_ub == 0 || reserve_ub > 0) {
+        return;
+    }
+    moe_flex_step(1);
+    sched_reserve();
+    moe_flex_back(1);
+}
+
+bool llama_context::set_rs_tail(uint32_t n) {
+    if (!memory) {
+        return false;
+    }
+    if (n > 0) {
+        // ggml_gated_delta_net_set_tail is in the CPU, CUDA and HIP backends
+        for (const auto & be : backends) {
+            ggml_backend_dev_t dev = ggml_backend_get_device(be.get());
+            if (dev == nullptr) {
+                return false;
+            }
+            const char * name = ggml_backend_reg_name(ggml_backend_dev_backend_reg(dev));
+            if (ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_CPU && strcmp(name, "CUDA") != 0 && strcmp(name, "ROCm") != 0) {
+                return false;
+            }
+        }
+    }
+    return memory->set_rs_tail(n);
+}
+
 void llama_context::sched_reserve() {
     if (!sched_need_reserve) {
         return;
@@ -3520,7 +3558,9 @@ int llama_context::decode_layer_major(llama_memory_context_i * mctx, uint32_t n_
                     if (n_first > 0) {
                         ggml_backend_tensor_get_async(backend_h, t_h_nextn, embd_nextn.data + offset*n_embd_h, 0, n_first*rb);
                     }
-                    ggml_backend_tensor_get_async(backend_h, t_h_nextn, embd_nextn.data + (offset + n_rows - 1)*n_embd_h, (n_rows - 1)*rb, rb);
+                    // the last rows: the next batch pairs with the last one, a checkpoint shortly before the end with an earlier one
+                    const int64_t n_last = std::min<int64_t>(n_rows, 8);
+                    ggml_backend_tensor_get_async(backend_h, t_h_nextn, embd_nextn.data + (offset + n_rows - n_last)*n_embd_h, (n_rows - n_last)*rb, n_last*rb);
                 } else {
                     ggml_backend_tensor_get_async(backend_h, t_h_nextn, embd_nextn.data + offset*n_embd_h, 0, n_rows*rb);
                 }
@@ -3668,8 +3708,10 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         }
     };
     const bool stream_held = copy_experts.s_keep && mtp_hold; // staged by an earlier call of a held pass
+    // against the small ubatch: a prompt that fits one lent ubatch (513-1024 tokens) stages the layer too, and its ~430 MiB have to go
+    // before the target takes the lent slots back (8 GB cards: the next small allocation found no memory)
     stream_keep_guard skg { this, mtp_stream_once && cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP && stream_bytes > 0 &&
-        batch_inp.tokens.size() > cparams.n_ubatch && !copy_experts.s_keep };
+        batch_inp.tokens.size() > (mug.ub_small > 0 ? mug.ub_small : cparams.n_ubatch) && !copy_experts.s_keep };
     if (stream_held) {
         skg.on = true;
     } else if (skg.on) {
@@ -3864,12 +3906,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         LC_PROF("ctx.decode.sched_reserve");
         sched_reserve();
     }
-    if (mc && flex_ub > 0 && reserve_ub > 0 && !mc->flex_in()) {
-        // the small compute buffers are back (their reserve freed the large ones): the lent slots too
-        LC_PROF("ctx.decode.flex_restore");
-        mc->flex_restore();
-        lc_od_dbg_free("flex restored", this, (int) cparams.ctx_type, (uint32_t) n_tokens_all);
-    }
+    moe_flex_back((uint32_t) n_tokens_all);
 
     bool did_optimize = false;
 
@@ -7026,6 +7063,19 @@ uint32_t llama_n_ubatch(const llama_context * ctx) {
 
 uint32_t llama_n_seq_max(const llama_context * ctx) {
     return ctx->n_seq_max();
+}
+
+bool llama_set_rs_tail(llama_context * ctx, uint32_t n) {
+    return ctx->set_rs_tail(n);
+}
+
+bool llama_set_rs_write_back(llama_context * ctx, llama_seq_id seq_id, uint32_t n) {
+    auto * mem = llama_get_memory(ctx);
+    return mem && mem->set_rs_write_back(seq_id, n);
+}
+
+void llama_moe_prompt_done(llama_context * ctx) {
+    ctx->moe_prompt_done();
 }
 
 uint32_t llama_n_rs_seq(const llama_context * ctx) {

@@ -92,6 +92,7 @@ static inline bool lc_big_graph_for_lap(const ggml_cgraph * g) { return g->n_nod
 #include "ggml.h"
 
 #include <algorithm>
+#include <set>
 #include <cmath>
 #include <array>
 #include <atomic>
@@ -5066,6 +5067,42 @@ static int ggml_cuda_prompt_fuse_check(ggml_backend_cuda_context & ctx, ggml_cgr
     return n;
 }
 
+// GGML_CUDA_FUSE_CHECK=1 (debug): after a fused range [i0, i1], its outputs (read after it) that share bytes with an input from before it. The allocator
+// frees an input after its last reader in the unfused order, so a kernel that writes such an output while it still reads that input is wrong, unless it
+// works in place or stages. Each kind of case is printed once
+static void ggml_cuda_fuse_check(const ggml_cgraph * cgraph, int i0, int i1) {
+    static std::set<std::string> said;
+    auto root = [](const ggml_tensor * t) { while (t->view_src) t = t->view_src; return t; };
+    std::unordered_set<const ggml_tensor *> made;
+    for (int k = i0; k <= i1; ++k) { if (!ggml_cuda_is_view_or_noop(cgraph->nodes[k])) made.insert(root(cgraph->nodes[k])); }
+    std::unordered_set<const ggml_tensor *> later;
+    for (int k = i1 + 1; k < std::min(cgraph->n_nodes, i1 + 400); ++k) {
+        for (int j = 0; j < GGML_MAX_SRC; ++j) { if (cgraph->nodes[k]->src[j]) later.insert(root(cgraph->nodes[k]->src[j])); }
+    }
+    for (int k = i0; k <= i1; ++k) {
+        const ggml_tensor * o = cgraph->nodes[k];
+        if (ggml_cuda_is_view_or_noop(o) || !o->data || (k != i1 && !later.count(root(o)))) continue;
+        const char * a = (const char *) o->data, * ae = a + ggml_nbytes(o);
+        for (int q = i0; q <= i1; ++q) {
+            const ggml_tensor * t = cgraph->nodes[q];
+            if (ggml_cuda_is_view_or_noop(t)) continue;
+            for (int j = 0; j < GGML_MAX_SRC; ++j) {
+                const ggml_tensor * r = t->src[j];
+                if (!r || !r->data || made.count(root(r)) || root(r) == root(o)) continue;
+                const char * b = (const char *) r->data, * be = b + ggml_nbytes(r);
+                if (a >= be || b >= ae) continue;
+                auto cut = [](const char * n) { const char * d = strrchr(n, '-'); return d ? std::string(n, d) : std::string(n, strncmp(n, "node_", 5) == 0 ? 4 : strlen(n)); };
+                const std::string key = std::string(ggml_op_name(cgraph->nodes[i0]->op)) + ".." + ggml_op_name(cgraph->nodes[i1]->op) + " (" + std::to_string(i1 - i0 + 1) +
+                    "): writes " + cut(o->name) + " " + ggml_op_name(o->op) + " +" + std::to_string(k - i0) + " over " + cut(r->name) + " " + ggml_op_name(r->op) + " src" + std::to_string(j) +
+                    " of +" + std::to_string(q - i0) + " " + ggml_op_name(t->op) + (a == b ? " (same start)" : " (shifted)");
+                if (said.insert(key).second) {
+                    fprintf(stderr, "fuse_check: node %d %s: %s, %lld rows\n", i0, o->name, key.c_str(), (long long) ggml_nrows(o));
+                }
+            }
+        }
+    }
+}
+
 static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, const bool use_cuda_graph, const bool cuda_graph_update_required, const void * graph_key) {
     // GGML_CUDA_Q8_CACHE: q8_1 inputs are reused only within one evaluation
     cuda_ctx->q8_cache_epoch++;
@@ -5185,6 +5222,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
 
             cuda_ctx->li_dst = nullptr;
             cuda_ctx->side_done.clear();
+            static const bool fuse_check = getenv("GGML_CUDA_FUSE_CHECK") != nullptr && atoi(getenv("GGML_CUDA_FUSE_CHECK")) != 0;
             for (int i = 0; i < cgraph->n_nodes; i++) {
                 ggml_tensor * node = cgraph->nodes[i];
 #ifdef USE_CUDA_GRAPH
@@ -5236,6 +5274,9 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                     }
                 }
 
+                if (fuse_check && i - prev_i > 1) {
+                    ggml_cuda_fuse_check(cgraph, prev_i, i - 1);
+                }
                 prev_i = i;
 
                 if (ggml_cuda_is_view_or_noop(node)) {

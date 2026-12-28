@@ -1319,7 +1319,7 @@ int ggml_cuda_gdn_gates_fuse(ggml_backend_cuda_context & ctx, ggml_cgraph * cgra
 // ---------------------------------------------------------------------------------------------------------------------
 // the GDN layer's run of a prompt batch (hc-prompt.cu, GGML_CUDA_HC_PROMPT): at the CONCAT only the columns that others read are written, the kernel
 // at the CONT(TRANSPOSE) reads the matmul's output in place. One matcher for both places: they must agree
-struct gcp_match { int icat, icont, last; const ggml_tensor * cat, * x, * conv, * silu, * rn[2], * sc[2]; bool y_all; };
+struct gcp_match { int icat, icont, last, n_end; const ggml_tensor * cat, * x, * conv, * silu, * rn[2], * sc[2]; bool y_all; };
 static bool gcp_find(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int icat, gcp_match & m) {
     const ggml_tensor * cat = cgraph->nodes[icat];
     if (cat->op != GGML_OP_CONCAT || ggml_get_op_params_i32(cat, 0) != 1 || cat->type != GGML_TYPE_F32 || cat->view_src != nullptr) return false;
@@ -1330,8 +1330,8 @@ static bool gcp_find(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph
     const auto al16 = [](const ggml_tensor * t) { return (uintptr_t) t->data % 16 == 0 && t->nb[1] % 16 == 0; };
     if (!al16(x) || !al16(cat) || !al16(st)) return false;
     const int n = cgraph->n_nodes;
-    m = {}; m.icat = icat; m.icont = -1; m.last = -1; m.cat = cat; m.x = x;
-    // readers of the concat: views of its last 3 columns, one transpose
+    m = {}; m.icat = icat; m.icont = -1; m.last = -1; m.n_end = GCF_DCONV - 1; m.cat = cat; m.x = x;
+    // readers of the concat: views of its last 3 columns (up to 8 more when the last tokens stay pending), one transpose
     const ggml_tensor * tr = nullptr;
     for (int j = icat + 1; j < n; ++j) {
         const ggml_tensor * t = cgraph->nodes[j];
@@ -1341,7 +1341,8 @@ static bool gcp_find(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph
             if (q == cat && t->op == GGML_OP_TRANSPOSE && tr == nullptr) { tr = t; continue; }
             if (q == tr && t->op == GGML_OP_CONT && m.icont < 0) { m.icont = j; continue; }
             const ggml_tensor * v = q == cat ? t : q;   // the view node itself, or a reader of it
-            if ((q == cat && t->op != GGML_OP_VIEW) || v->view_offs < (size_t) nt*cat->nb[1] || v == tr) return false;
+            if ((q == cat && t->op != GGML_OP_VIEW) || v->view_offs < (size_t) (nt - 8)*cat->nb[1] || v == tr) return false;
+            m.n_end = std::max<int>(m.n_end, (int) (nt + GCF_DCONV - 1 - (int64_t) (v->view_offs/cat->nb[1])));
         }
     }
     if (tr == nullptr || m.icont < 0) return false;
@@ -1399,7 +1400,7 @@ int ggml_cuda_gcp_fuse(ggml_backend_cuda_context & ctx, ggml_cgraph * cgraph, in
         if (check || !gcp_find(ctx, cgraph, i, m)) return 0;
         const ggml_tensor * st = node->src[0];
         ggml_cuda_gcp_cat(ctx, (const float *) st->data, (const float *) m.x->data, (float *) node->data, st->nb[1]/sizeof(float), m.x->nb[1]/sizeof(float),
-            node->nb[1]/sizeof(float), (int) node->ne[0], (int) m.x->ne[1]);
+            node->nb[1]/sizeof(float), (int) node->ne[0], (int) m.x->ne[1], m.n_end);
         return -1;   // this node only
     }
     if (node->op == GGML_OP_CONT && node->src[0]->op == GGML_OP_TRANSPOSE && node->src[0]->src[0]->op == GGML_OP_CONCAT) {

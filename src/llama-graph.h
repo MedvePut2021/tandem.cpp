@@ -364,6 +364,9 @@ public:
     uint32_t head;
     int32_t rs_z;
 
+    // last tokens a long ubatch leaves pending, see llama_memory_recurrent_context::get_rs_tail
+    uint32_t rs_tail = 0;
+
     // the states are read from the cache, see llama_memory_recurrent_context::get_rs_in_place
     bool rs_in_place;
 

@@ -735,6 +735,21 @@ void common_models_handler_apply(common_models_handler & handler, common_params 
         }
     }
 
+    // tandem.cpp: --spec-draft-n-max 0 is no draft model at all (it loaded the head and then failed every request with "Invalid input batch")
+    if (params.speculative.draft.n_max == 0) {
+        auto & types = params.speculative.types;
+        const size_t n = types.size();
+        types.erase(std::remove_if(types.begin(), types.end(), [](common_speculative_type t) {
+            return common_speculative_type_to_str(t).rfind("draft-", 0) == 0; }), types.end());
+        if (types.size() != n) {
+            LOG_INF("--spec-draft-n-max 0: no draft model\n");
+            params.speculative.draft.mparams = {};
+        }
+        if (types.empty()) {
+            types = { COMMON_SPECULATIVE_TYPE_NONE };
+        }
+    }
+
     // tandem.cpp: LLAMA_MTP_GRAFT=1 with an MTP head as the draft model (-md): the head replaces the model's own MTP layer at load
     // (llama-model-loader.cpp) and the model drafts with that; no second model
     if (const char * gr = getenv("LLAMA_MTP_GRAFT"); gr && atoi(gr) != 0 && !params.speculative.draft.mparams.path.empty() &&

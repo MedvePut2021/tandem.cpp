@@ -2619,6 +2619,13 @@ void ggml_cuda_fusion_add_alloc_deps(ggml_backend_cuda_context * cuda_ctx, ggml_
         }
     }
     for (int i = 0; i < cgraph->n_nodes; ++i) {
+        // ggml_cuda_idx_all_fuse reads the scores' mask while it writes the selection
+        ggml_tensor * sel = cgraph->nodes[i];
+        if (sel->op == GGML_OP_TOP_K_MASK && sel->src[2] && sel->src[2]->op == GGML_OP_LIGHTNING_INDEXER && sel->src[2]->src[3]) {
+            params->add_alloc_dep(params->user_data, sel->src[2]->src[3], sel);
+        }
+    }
+    for (int i = 0; i < cgraph->n_nodes; ++i) {
         // Keep the inputs of the fused gate/up/GLU MMQ kernel alive until the GLU so that they cannot alias its output (under op offload the weights are buffer copies).
         if (i + 2 < cgraph->n_nodes && cgraph->nodes[i + 2]->op == GGML_OP_GLU) {
             ggml_tensor * glu  = cgraph->nodes[i + 2];

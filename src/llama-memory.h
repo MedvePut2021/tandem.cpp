@@ -151,6 +151,11 @@ struct llama_memory_i {
     virtual void seq_add (llama_seq_id seq_id,                              llama_pos p0, llama_pos p1, llama_pos shift) = 0;
     virtual void seq_div (llama_seq_id seq_id,                              llama_pos p0, llama_pos p1, int d) = 0;
 
+    // llama_set_rs_tail: a batch leaves its last n tokens pending (state n tokens back in the same batch). false: not supported
+    virtual bool set_rs_tail(uint32_t n) { (void) n; return false; }
+    // llama_set_rs_write_back: state_write writes the state n tokens back, which has to be available (0: the current one)
+    virtual bool set_rs_write_back(llama_seq_id seq_id, uint32_t n) { (void) seq_id; return n == 0; }
+
     virtual llama_pos seq_pos_min(llama_seq_id seq_id) const = 0;
     virtual llama_pos seq_pos_max(llama_seq_id seq_id) const = 0;
 

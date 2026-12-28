@@ -591,6 +591,19 @@ extern "C" {
     LLAMA_API uint32_t llama_n_seq_max  (const struct llama_context * ctx);
     LLAMA_API uint32_t llama_n_rs_seq   (const struct llama_context * ctx);
 
+    // tandem.cpp: recurrent and hybrid models that roll back by replaying pending tokens (n_rs_seq > 0): every llama_process() call of
+    // one sequence leaves its last n tokens pending, so that the state n tokens before the end of a prompt can be saved after the
+    // prompt ran as one batch (llama_set_rs_write_back). false: not supported here (n <= n_rs_seq + 1; CUDA, HIP and CPU only)
+    LLAMA_API bool llama_set_rs_tail(struct llama_context * ctx, uint32_t n);
+
+    // the next llama_state_seq_get_*() calls of seq_id write its recurrent state n tokens back (0: the current one again).
+    // false: that state is not available
+    LLAMA_API bool llama_set_rs_write_back(struct llama_context * ctx, llama_seq_id seq_id, uint32_t n);
+
+    // the prompt is done and its first token sent: gives the memory that the MoE cache lent to the prompt back to it now, not at
+    // the start of the next small batch (nothing to do without a lend)
+    LLAMA_API void llama_moe_prompt_done(struct llama_context * ctx);
+
     // tandem.cpp: turns the MoE cache's shadow mode on or off for the next decodes (see llama_moe_cache::set_shadow);
     // returns whether it is on (only when the experts are read from the SSD)
     LLAMA_API bool     llama_moe_shadow (struct llama_context * ctx, bool on);

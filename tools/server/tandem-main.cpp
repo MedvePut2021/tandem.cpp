@@ -703,6 +703,12 @@ static tandem_plan make_plan(const tandem_args & a) {
                 p.flag({"--spec-draft-n-max", "4"}, "4 drafts: card > 24 GB and more than 10 cores");
             }
         }
+        if (qwen4 && !own_mtp && n_gpu == 1 && gpu_cc >= 700 && !(vd && atoi(vd) == 0)) {
+            // also with a draft count of the user's own. Without them each request reserves again and rebuilds its graphs: 5090 582 -> 634 tok/s, 5070 Ti
+            // 308 -> 327, first token of a 100-token prompt 172 -> 153 ms (n=40, 2026-12-27)
+            p.setenv_if_unset("LLAMA_SRV_KEEP_SAMPLER", "1", "requests with the same sampling settings keep the prepared graphs");
+            p.setenv_if_unset("LLAMA_KV_N_PAD", "2048", "a growing chat changes the graphs every 2048 tokens instead of 256");
+        }
         if (qwen4) {
             p.setenv_if_unset("LLAMA_MOE_DRAFT_CUT", "auto", "one draft less when the expert cache holds < 50% of the experts");
             p.setenv_if_unset("LLAMA_MOE_VRAM_FREQ", "auto", "evict by use count when the experts outside VRAM exceed half the RAM");

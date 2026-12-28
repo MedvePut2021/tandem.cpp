@@ -97,6 +97,10 @@ void common_speculative_accept(common_speculative * spec, llama_seq_id, uint16_t
 
 // (optional) get/set internal state
 bool common_speculative_get_state(common_speculative * spec, llama_seq_id seq_id, std::vector<uint8_t> & data);
+
+// the state n_back tokens before the end of the batch that common_speculative_process() saw last (before the next target decode).
+// true with empty data: no implementation has a state. false: not available. seq_id < 0: only whether it can work at all
+bool common_speculative_get_state_back(common_speculative * spec, llama_seq_id seq_id, int32_t n_back, std::vector<uint8_t> & data);
 void common_speculative_set_state(common_speculative * spec, llama_seq_id seq_id, const std::vector<uint8_t> & data);
 
 // print statistics about the speculative decoding
