@@ -353,7 +353,31 @@ struct common_sampler * common_sampler_init(
 
         bool use_adaptive_p = false; // see below
 
+        // tandem: at temperature 0 with every sampler that changes or drops the top logit inactive, top-k / top-p / min-p / top-n-sigma never
+        // remove the most likely token: only the argmax is left (with backend sampling ~30 GPU kernels less per token). LLAMA_GREEDY_ARGMAX=0: off
+        static const bool greedy_argmax = getenv("LLAMA_GREEDY_ARGMAX") == nullptr || atoi(getenv("LLAMA_GREEDY_ARGMAX")) != 0;
+        const bool argmax_only = greedy_argmax && params.n_probs == 0 && !params.samplers.empty() &&
+            params.samplers.back() == COMMON_SAMPLER_TYPE_TEMPERATURE && params.temp == 0.0f && params.dynatemp_range == 0.0f &&
+            std::all_of(params.samplers.begin(), params.samplers.end(), [&](const enum common_sampler_type t) {
+                switch (t) {
+                    case COMMON_SAMPLER_TYPE_TOP_K:
+                    case COMMON_SAMPLER_TYPE_TOP_P:
+                    case COMMON_SAMPLER_TYPE_MIN_P:
+                    case COMMON_SAMPLER_TYPE_TOP_N_SIGMA:
+                    case COMMON_SAMPLER_TYPE_TEMPERATURE: return true;
+                    case COMMON_SAMPLER_TYPE_DRY:         return params.dry_multiplier == 0.0f || params.dry_penalty_last_n == 0;
+                    case COMMON_SAMPLER_TYPE_PENALTIES:   return params.penalty_last_n == 0 ||
+                        (params.penalty_repeat == 1.0f && params.penalty_freq == 0.0f && params.penalty_present == 0.0f);
+                    case COMMON_SAMPLER_TYPE_TYPICAL_P:   return params.typ_p >= 1.0f;
+                    case COMMON_SAMPLER_TYPE_XTC:         return params.xtc_probability <= 0.0f;
+                    default:                              return false;
+                }
+            });
+
         for (const auto & cnstr : params.samplers) {
+            if (argmax_only) {
+                break;
+            }
             switch (cnstr) {
                 case COMMON_SAMPLER_TYPE_DRY:
                     {

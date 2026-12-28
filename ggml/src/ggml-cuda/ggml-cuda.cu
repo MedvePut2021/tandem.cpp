@@ -4927,12 +4927,14 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
             }
 
             cuda_ctx->li_dst = nullptr;
+            cuda_ctx->side_done.clear();
             for (int i = 0; i < cgraph->n_nodes; i++) {
                 ggml_tensor * node = cgraph->nodes[i];
 #ifdef USE_CUDA_GRAPH
                 // fused nodes are skipped together, so a cut never splits a fusion
                 // a concurrent region must join before its capture can end
                 if (use_cuda_graph && chunk_size > 0 && i >= chunk_end && !is_concurrent_event_active && ggml_cuda_moe_db_open == 0) {
+                    ggml_cuda_side_warm_join(*cuda_ctx);
                     ggml_cuda_graph_launch_chunk(cuda_ctx, graph, n_chunks++);
                     CUDA_CHECK(cudaStreamBeginCapture(cuda_ctx->stream(), cudaStreamCaptureModeRelaxed));
                     chunk_end = i + chunk_size;
@@ -5005,6 +5007,21 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                     const int hc_skip = ggml_cuda_hc_mix_fuse(*cuda_ctx, cgraph, i);
                     if (hc_skip > 0) {
                         i += hc_skip;
+                        continue;
+                    }
+                    const int ia_skip = ggml_cuda_idx_all_fuse(*cuda_ctx, cgraph, i);
+                    if (ia_skip > 0) {
+                        i += ia_skip;
+                        continue;
+                    }
+                    const int is_skip = ggml_cuda_idx_sel_fuse(*cuda_ctx, cgraph, i);
+                    if (is_skip > 0) {
+                        i += is_skip;
+                        continue;
+                    }
+                    const int ik_skip = ggml_cuda_idx_key_fuse(*cuda_ctx, cgraph, i);
+                    if (ik_skip > 0) {
+                        i += ik_skip;
                         continue;
                     }
                     const int gm_skip = ggml_cuda_gdn_mid_fuse(*cuda_ctx, cgraph, i);
@@ -5132,6 +5149,10 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                     try_launch_concurrent_event(node);
                }
             }
+        }
+
+        if (cuda_ctx->side_open) {
+            ggml_cuda_side_warm_join(*cuda_ctx); // a capture must not end with an open fork
         }
 
 #ifdef USE_CUDA_GRAPH

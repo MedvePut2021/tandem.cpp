@@ -180,6 +180,7 @@ struct gguf_head {
     int64_t     nextn    = 0;      // <arch>.nextn_predict_layers: MTP layers
     int64_t     eagle3_target = 0; // eagle3.target_hidden_size
     bool        blk0     = false;  // has layer 0 (a full model, not a draft head)
+    uint64_t    ple_bytes = 0;     // the n-gram / per-layer word table: an input tensor, never placed in VRAM
 };
 
 static int64_t get_int(gguf_context * g, const std::string & key) {
@@ -219,6 +220,9 @@ static gguf_head read_head(const std::string & path, bool all_shards = false) {
                 h.nextn         = get_int(g, h.arch + ".nextn_predict_layers");
                 h.eagle3_target = get_int(g, "eagle3.target_hidden_size");
             }
+        }
+        if (const int64_t kt = gguf_find_tensor(g, "per_layer_token_embd.weight"); kt >= 0) {
+            h.ple_bytes = gguf_get_tensor_size(g, kt);
         }
         h.blk0  = h.blk0  || gguf_find_tensor(g, "blk.0.attn_norm.weight") >= 0 || gguf_find_tensor(g, "blk.0.ffn_norm.weight") >= 0;
         gguf_free(g);
@@ -565,11 +569,14 @@ static tandem_plan make_plan(const tandem_args & a) {
         p.flag({"-ub", "256"}, buf);
     }
     const double kv = 0.7 * (ctx > 0 ? ctx : 16384) / 16384.0;
+    // the n-gram table (Qwen4-35B: 10.7 of 33.8 GiB) stays in RAM on every card. Counted as VRAM, a 5090 got the expert cache
+    // although all experts fit: 219 instead of 251 tok/s without drafts, 380 instead of 514 with 4 (NOTES 2026-12-26)
+    const double vsize = size - h.ple_bytes / GiB;
     const bool placed = a.has({"-cmoe", "--cpu-moe", "-ncmoe", "--n-cpu-moe", "--moe-cache-mib"}) || ot_places_experts(a);
     if (placed) {
         p.note("(experts placed by your flags)", "-cmoe / -ncmoe / --moe-cache-mib or an -ot on expert tensors given: no expert-cache default");
-    } else if (size + head_gib + kv + 2 < vram) {
-        snprintf(buf, sizeof(buf), "the %.0f GiB model fits in %.0f GiB of VRAM: no expert cache needed", size, vram);
+    } else if (vsize + head_gib + kv + 2 < vram) {
+        snprintf(buf, sizeof(buf), "%.0f GiB of weights for the GPU fit in %.0f GiB of VRAM: no expert cache needed", vsize, vram);
         p.note("(no -cmoe)", buf);
     } else {
         p.flag({"-cmoe", "--moe-cache-mib", "auto"}, "experts stay in RAM; leftover VRAM becomes the expert cache");
@@ -605,6 +612,12 @@ static tandem_plan make_plan(const tandem_args & a) {
         // only acts where the GPU waits for the CPU's experts inside the graph (zero-split decode). 5070 Ti / 5060 Ti held to 8 GB +4.4% / +4.1%,
         // 5060 Ti at 6 GB +3.9%, 5070 Ti 16 GB neutral (2026-12-25)
         p.setenv_if_unset("GGML_CUDA_L2_WARM", "-1", "the GPU loads the next layer's weights into its cache while it waits for the CPU");
+        if (n_gpu == 1 && vram > 8.5) {
+            // up to 8 GB the wait for the CPU hides the gain, and it costs up to ~50 MiB
+            p.setenv_if_unset("GGML_CUDA_SHEXP_STREAM", "1", "each layer's shared expert runs beside its other experts");
+            // no drafts +3.5..6% on a 5090, 5070 Ti and 5060 Ti; -1: off by itself below 32 MB of L2 (2026-12-26)
+            p.setenv_if_unset("GGML_CUDA_SIDE_WARM", "-1", "the GPU reads the next weights into its cache while small jobs run");
+        }
     }
     if (kind == DRAFT_MTP && !spec_given) {
         // the launcher's own placement, also when the user spelled it out

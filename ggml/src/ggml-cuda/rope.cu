@@ -1023,3 +1023,204 @@ void ggml_cuda_op_rms_norm_mul_rope_fused(ggml_backend_cuda_context & ctx,
         GGML_ABORT("fatal error");
     }
 }
+
+// GGML_CUDA_IDX_KEY_FUSE (default on, =0 off): qwen4exp's QSA key step for a small batch as one kernel:
+//   FILL(0) -> CONCAT(raw key, 0) -> SET_ROWS(index cache) -> GET_ROWS(members of the new pools) -> CONT/ADD/SCALE (mean) ->
+//   RMS_NORM -> MUL -> ROPE (sections) -> SET_ROWS(pooled halves)
+// The replayed graph always holds at least one new pool, so this ran as 11 kernels per attention layer and token. Same arithmetic in the
+// same order (bit-identical): the member rows this batch writes are taken from the raw keys, through the cache type; a token row's zeroed
+// pooled half is skipped where a new pool lands on it (the graph writes the pool last).
+struct idx_key_args {
+    const float   * raw;     // [n_dim, nt]
+    int64_t         s_raw;
+    char          * store;   // rows [raw key | pooled key], half
+    const int64_t * store_ids;
+    const char    * gather;
+    const int32_t * member;  // [kpool, n_new]
+    char          * pooled;
+    const int64_t * rep;     // [n_new]
+    size_t          nb;      // cache row stride
+    const float   * gamma;
+    const int32_t * pos;     // [4*n_new]
+    int   n_dim, nt, kpool, n_new, n_dims, n_offs;
+    float scale, eps, freq_scale, ext_factor, attn_factor, theta_scale;
+    rope_corr_dims corr;
+    mrope_sections sections;
+    bool  is_imrope;
+};
+
+static __global__ void idx_key_fused(const idx_key_args a) {
+    constexpr int NT = 32;
+    __shared__ float sm[1024];
+    const int tid = threadIdx.x;
+    ggml_cuda_pdl_sync();
+    if ((int) blockIdx.x >= a.n_new) {
+        // one token's row
+        const int t = blockIdx.x - a.n_new;
+        char * row = a.store + a.store_ids[t]*a.nb;
+        bool zero = true;
+        for (int p = 0; p < a.n_new; ++p) {
+            zero = zero && a.pooled + a.rep[p]*a.nb != row + a.n_dim*sizeof(half);
+        }
+        for (int d = tid; d < a.n_dim; d += NT) {
+            ((half *) row)[d] = ggml_cuda_cast<half>(a.raw[t*a.s_raw + d]);
+            if (zero) {
+                ((half *) row)[a.n_dim + d] = ggml_cuda_cast<half>(0.0f);
+            }
+        }
+        return;
+    }
+    const int p  = blockIdx.x;
+    const int n4 = a.n_dim/4;
+    float4 v = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    float tmp = 0.0f;
+    if (tid < n4) {
+        for (int k = 0; k < a.kpool; ++k) {
+            const char * row = a.gather + (int64_t) a.member[p*a.kpool + k]*a.nb;
+            int own = -1;
+            for (int t = 0; t < a.nt; ++t) {
+                if (a.store + a.store_ids[t]*a.nb == row) {
+                    own = t;
+                }
+            }
+            float s[4];
+            for (int e = 0; e < 4; ++e) {
+                const half h = own >= 0 ? ggml_cuda_cast<half>(a.raw[own*a.s_raw + 4*tid + e]) : ((const half *) row)[4*tid + e];
+                s[e] = ggml_cuda_cast<float>(h);
+            }
+            if (k == 0) {
+                v = make_float4(s[0], s[1], s[2], s[3]);
+            } else {
+                v.x += s[0]; v.y += s[1]; v.z += s[2]; v.w += s[3];
+            }
+        }
+        v.x *= a.scale; v.y *= a.scale; v.z *= a.scale; v.w *= a.scale;
+        tmp = v.x*v.x + v.y*v.y + v.z*v.z + v.w*v.w;
+    }
+    // n_dim <= 128: rms_norm_f32's vec path with a block of one warp
+    tmp = block_reduce<block_reduce_method::SUM, NT>(tmp, sm);
+    const float ns = rsqrtf(tmp/a.n_dim + a.eps);
+    if (tid < n4) {
+        const float4 g = ((const float4 *) a.gamma)[tid];
+        sm[4*tid + 0] = ns*v.x*g.x;
+        sm[4*tid + 1] = ns*v.y*g.y;
+        sm[4*tid + 2] = ns*v.z*g.z;
+        sm[4*tid + 3] = ns*v.w*g.w;
+    }
+    __syncthreads();
+    // rope_multi for one head, position row p
+    half * dst = (half *) (a.pooled + a.rep[p]*a.nb);
+    for (int h = tid; h < a.n_dim/2; h += NT) {
+        const int i0 = 2*h;
+        if (i0 < a.n_offs || i0 >= a.n_offs + a.n_dims) {
+            dst[i0 + 0] = ggml_cuda_cast<half>(sm[i0 + 0]);
+            dst[i0 + 1] = ggml_cuda_cast<half>(sm[i0 + 1]);
+            continue;
+        }
+        const int iw = i0 - a.n_offs;
+        const float theta_base = a.pos[rope_mrope_pos_idx(iw, p, a.n_new, a.sections, a.is_imrope)] * powf(a.theta_scale, iw / 2.0f);
+        float cos_theta;
+        float sin_theta;
+        rope_yarn<true>(theta_base/1.0f, a.freq_scale, a.corr, iw, a.ext_factor, a.attn_factor, cos_theta, sin_theta);
+        const float x0 = sm[h + a.n_offs/2 + 0];
+        const float x1 = sm[h + a.n_offs/2 + a.n_dims/2];
+        dst[h + a.n_offs/2 + 0]          = ggml_cuda_cast<half>(x0*cos_theta - x1*sin_theta);
+        dst[h + a.n_offs/2 + a.n_dims/2] = ggml_cuda_cast<half>(x0*sin_theta + x1*cos_theta);
+    }
+}
+
+static bool ikf_noop(const ggml_tensor * t) {
+    return t->op == GGML_OP_NONE || t->op == GGML_OP_RESHAPE || t->op == GGML_OP_VIEW || t->op == GGML_OP_PERMUTE || t->op == GGML_OP_TRANSPOSE;
+}
+static bool ikf_of(const ggml_tensor * v, const ggml_tensor * base) { // v is base, or a view of it that starts at off bytes
+    while (v->view_src) { v = v->view_src; }
+    return v == base;
+}
+
+int ggml_cuda_idx_key_fuse(ggml_backend_cuda_context & ctx, ggml_cgraph * cgraph, int i) {
+    static const bool on = getenv("GGML_CUDA_IDX_KEY_FUSE") == nullptr || atoi(getenv("GGML_CUDA_IDX_KEY_FUSE")) != 0;
+    ggml_tensor * fill = cgraph->nodes[i];
+    if (!on || fill->op != GGML_OP_FILL || fill->type != GGML_TYPE_F32 || ggml_get_op_params_f32(fill, 0) != 0.0f) return 0;
+    int j = i + 1;
+    auto next = [&]() -> ggml_tensor * { while (j < cgraph->n_nodes && ikf_noop(cgraph->nodes[j])) ++j; return j < cgraph->n_nodes ? cgraph->nodes[j++] : nullptr; };
+    idx_key_args a = {};
+
+    ggml_tensor * cat = next();
+    if (!cat || cat->op != GGML_OP_CONCAT || ggml_get_op_params_i32(cat, 0) != 0 || cat->src[1] != fill) return 0;
+    const ggml_tensor * raw = cat->src[0];
+    const int64_t n_dim = raw->ne[0], nt = raw->ne[1];
+    if (raw->type != GGML_TYPE_F32 || raw->nb[0] != sizeof(float) || raw->ne[2] != 1 || raw->ne[3] != 1 || nt > 8 ||
+            n_dim < 8 || n_dim > 128 || n_dim % 8 != 0 || fill->ne[0] != n_dim || fill->ne[1] != nt) return 0;
+
+    ggml_tensor * st = next();
+    if (!st || st->op != GGML_OP_SET_ROWS || !ikf_of(st->src[0], cat) || st->src[0]->data != cat->data || st->type != GGML_TYPE_F16 || st->ne[0] != 2*n_dim ||
+            st->ne[2] != 1 || st->ne[3] != 1 || st->nb[0] != 2 || st->src[1]->type != GGML_TYPE_I64 || st->src[1]->ne[0] != nt ||
+            ggml_nelements(st->src[1]) != nt || !ggml_is_contiguous(st->src[1]) || ggml_nelements(st->src[0]) != 2*n_dim*nt) return 0;
+
+    ggml_tensor * gr = next();
+    if (!gr || gr->op != GGML_OP_GET_ROWS || gr->src[0]->type != GGML_TYPE_F16 || gr->src[0]->nb[0] != 2 || gr->src[0]->nb[1] != st->nb[1] || gr->ne[0] != n_dim ||
+            gr->src[0]->ne[2] != 1 || gr->src[1]->type != GGML_TYPE_I32 || !ggml_is_contiguous(gr->src[1]) || ggml_nelements(gr->src[1]) != gr->ne[1]) return 0;
+    ggml_tensor * mean = next();
+    if (!mean || mean->op != GGML_OP_CONT || !ikf_of(mean->src[0], gr) || mean->src[0]->data != gr->data || mean->ne[0] != n_dim || mean->ne[2] != 1) return 0;
+    const int64_t n_new = mean->ne[1];
+    if (n_new < 1 || n_new > 64 || gr->ne[1] % n_new != 0) return 0;
+    const int64_t kpool = gr->ne[1]/n_new;
+    const ggml_tensor * mids[24];
+    int n_mid = 0;
+    if (kpool < 2 || kpool > 16) return 0;
+    auto slice = [&](const ggml_tensor * s, int64_t k) {
+        return ikf_of(s, gr) && (const char *) s->data == (const char *) gr->data + k*gr->nb[1] && s->ne[0] == n_dim && s->ne[1] == n_new &&
+            s->ne[2] == 1 && s->nb[0] == sizeof(float) && (n_new == 1 || s->nb[1] == kpool*gr->nb[1]);
+    };
+    if (!slice(mean->src[0], 0)) return 0;
+    mids[n_mid++] = fill; mids[n_mid++] = cat; mids[n_mid++] = gr; mids[n_mid++] = mean;
+    for (int64_t k = 1; k < kpool; ++k) {
+        ggml_tensor * add = next();
+        if (!add || add->op != GGML_OP_ADD || add->src[0] != mean || !slice(add->src[1], k)) return 0;
+        mids[n_mid++] = mean = add;
+    }
+    ggml_tensor * sc = next();
+    if (!sc || sc->op != GGML_OP_SCALE || sc->src[0] != mean || ggml_get_op_params_f32(sc, 1) != 0.0f) return 0;
+    ggml_tensor * rn = next();
+    if (!rn || rn->op != GGML_OP_RMS_NORM || rn->src[0] != sc) return 0;
+    ggml_tensor * mul = next();
+    if (!mul || mul->op != GGML_OP_MUL || mul->src[0] != rn || mul->src[1]->type != GGML_TYPE_F32 || ggml_nelements(mul->src[1]) != n_dim ||
+            mul->src[1]->ne[0] != n_dim || (uintptr_t) mul->src[1]->data % 16 != 0) return 0;
+    ggml_tensor * rope = next();
+    if (!rope || rope->op != GGML_OP_ROPE || !ikf_of(rope->src[0], mul) || rope->src[0]->data != mul->data || rope->src[2] != nullptr || rope->ne[0] != n_dim || rope->ne[1] != 1 ||
+            rope->ne[2] != n_new || rope->ne[3] != 1 || rope->src[1]->type != GGML_TYPE_I32 || ggml_nelements(rope->src[1]) != 4*n_new) return 0;
+    const int mode = ggml_get_op_params_i32(rope, 2);
+    if (!(mode & GGML_ROPE_TYPE_MROPE) || mode == GGML_ROPE_TYPE_VISION) return 0;
+    ggml_tensor * sp = next();
+    const int last = j - 1;
+    if (!sp || sp->op != GGML_OP_SET_ROWS || !ikf_of(sp->src[0], rope) || sp->src[0]->data != rope->data || sp->type != GGML_TYPE_F16 || sp->ne[0] != n_dim || sp->nb[1] != st->nb[1] ||
+            sp->ne[2] != 1 || sp->src[1]->type != GGML_TYPE_I64 || ggml_nelements(sp->src[1]) != n_new || !ggml_is_contiguous(sp->src[1])) return 0;
+    mids[n_mid++] = sc; mids[n_mid++] = rn; mids[n_mid++] = mul; mids[n_mid++] = rope;
+    for (int m = 0; m < n_mid; ++m) {
+        if (ctx.read_after(cgraph, last, mids[m])) return 0;
+    }
+
+    a.raw    = (const float *) raw->data;           a.s_raw     = raw->nb[1]/sizeof(float);
+    a.store  = (char *) st->data;                   a.store_ids = (const int64_t *) st->src[1]->data;
+    a.gather = (const char *) gr->src[0]->data;     a.member    = (const int32_t *) gr->src[1]->data;
+    a.pooled = (char *) sp->data;                   a.rep       = (const int64_t *) sp->src[1]->data;
+    a.nb     = st->nb[1];
+    a.gamma  = (const float *) mul->src[1]->data;   a.pos       = (const int32_t *) rope->src[1]->data;
+    a.n_dim  = n_dim; a.nt = nt; a.kpool = kpool; a.n_new = n_new;
+    a.scale  = ggml_get_op_params_f32(sc, 0);
+    a.eps    = ggml_get_op_params_f32(rn, 0);
+    a.n_dims = ggml_get_op_params_i32(rope, 1);
+    a.n_offs = ggml_get_op_params_i32(rope, 15);
+    const float freq_base = ggml_get_op_params_f32(rope, 5);
+    a.freq_scale  = ggml_get_op_params_f32(rope, 6);
+    a.ext_factor  = ggml_get_op_params_f32(rope, 7);
+    a.attn_factor = ggml_get_op_params_f32(rope, 8);
+    memcpy(&a.sections.v, (const int32_t *) rope->op_params + 11, sizeof(int)*4);
+    a.is_imrope   = mode == GGML_ROPE_TYPE_IMROPE;
+    a.theta_scale = powf(freq_base, -2.0f/a.n_dims);
+    ggml_rope_yarn_corr_dims(a.n_dims, ggml_get_op_params_i32(rope, 4), freq_base, ggml_get_op_params_f32(rope, 9), ggml_get_op_params_f32(rope, 10),
+                             ggml_rope_get_truncate(rope), a.corr.v);
+    ggml_cuda_kernel_launch_own(idx_key_fused, ggml_cuda_kernel_launch_params(dim3((unsigned) (n_new + nt)), dim3(32), (size_t) 0, ctx.stream()), a);
+    CUDA_CHECK(cudaGetLastError());
+    return last - i;
+}

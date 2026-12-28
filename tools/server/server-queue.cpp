@@ -43,6 +43,7 @@ int server_queue::post(server_task && task, bool front) {
     if (reset_timer) {
         time_last_task = ggml_time_ms();
     }
+    worker_wake();
     condition_tasks.notify_one();
     return task_id;
 }
@@ -69,6 +70,7 @@ int server_queue::post(std::vector<server_task> && tasks, bool front) {
     if (reset_timer) {
         time_last_task = ggml_time_ms();
     }
+    worker_wake();
     condition_tasks.notify_one();
     return 0;
 }
@@ -109,6 +111,7 @@ void server_queue::pop_deferred_task(int id_slot) {
         }
     }
     time_last_task = ggml_time_ms();
+    worker_wake();
     condition_tasks.notify_one();
 }
 
@@ -165,48 +168,47 @@ bool server_queue::process_new_tasks(bool is_yielding) {
     }
 }
 
+bool server_queue::worker_has_work() const {
+    // tandem: the loop's own NEXT_RESPONSE marker (always queued while the slots are busy) needs no worker
+    return worker.yielding && running && std::any_of(queue_tasks.begin(), queue_tasks.end(), [](const server_task & t) {
+        return t.type != SERVER_TASK_TYPE_NEXT_RESPONSE;
+    });
+}
+
+void server_queue::worker_wake() {
+    if (worker_has_work()) {
+        worker.cv.notify_one();
+    }
+}
+
+// tandem: the worker sleeps through a yield unless a task arrives. Upstream wakes it at the start and the end of every yield, and the main
+// thread waits for it to go back to sleep: ~40 us per decode, several times per round with drafts
 void server_queue::worker_loop() {
+    std::unique_lock<std::mutex> lock(mutex_tasks);
     while (true) {
-        {
-            std::unique_lock<std::mutex> lock(mutex_tasks);
-            // wait on busy instead of yielding - busy stays set even when the yield already ended
-            worker.cv.wait(lock, [&]{
-                return worker.stop || worker.busy;
-            });
-            if (worker.stop) {
-                return;
-            }
+        worker.cv.wait(lock, [&]{
+            return worker.stop || worker_has_work();
+        });
+        if (worker.stop) {
+            return;
+        }
+        worker.busy = true;
+        lock.unlock();
+
+        std::exception_ptr exception;
+        try {
+            // note: do not hold any lock here, the callback may post new tasks
+            process_new_tasks(true);
+        } catch (...) {
+            exception = std::current_exception();
         }
 
-        // process tasks while the yield is active
-        while (true) {
-            bool terminated = false;
-            try {
-                // note: do not hold any lock here, the callback may post new tasks
-                terminated = process_new_tasks(true);
-            } catch (...) {
-                std::unique_lock<std::mutex> lock(mutex_tasks);
-                worker.exception = std::current_exception();
-                break;
-            }
-
-            std::unique_lock<std::mutex> lock(mutex_tasks);
-            if (terminated || worker.stop || !worker.yielding) {
-                break;
-            }
-            if (!queue_tasks.empty()) {
-                continue; // a new task arrived in the meantime
-            }
-            condition_tasks.wait(lock, [&]{
-                return worker.stop || !running || !worker.yielding || !queue_tasks.empty();
-            });
+        lock.lock();
+        if (exception) {
+            worker.exception = exception;
         }
-
-        // signal to yield_to_queue() that no more tasks will be processed
-        {
-            std::unique_lock<std::mutex> lock(mutex_tasks);
-            worker.busy = false;
-        }
+        // signal to yield_to_queue() that no more tasks are being processed
+        worker.busy = false;
         condition_tasks.notify_all();
     }
 }
@@ -231,11 +233,10 @@ void server_queue::yield_to_queue(std::function<void()> && work) {
 
     {
         std::unique_lock<std::mutex> lock(mutex_tasks);
-        GGML_ASSERT(!worker.busy && "yield_to_queue() cannot be nested");
-        worker.busy     = true;
+        GGML_ASSERT(!worker.busy && !worker.yielding && "yield_to_queue() cannot be nested");
         worker.yielding = true;
+        worker_wake();
     }
-    worker.cv.notify_one();
 
     // run the work on the current thread, so that all ggml compute stays on the same thread
     std::exception_ptr exception;
@@ -250,7 +251,6 @@ void server_queue::yield_to_queue(std::function<void()> && work) {
 
         // the yield is over, wait for the worker to finish its current task
         worker.yielding = false;
-        condition_tasks.notify_all();
         condition_tasks.wait(lock, [&]{
             return !worker.busy;
         });

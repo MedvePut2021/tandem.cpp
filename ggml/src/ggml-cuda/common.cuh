@@ -1477,6 +1477,12 @@ struct ggml_backend_cuda_context {
     struct { const void * p[16]; size_t n16[16]; int n = 0; } l2_warm;
     uint32_t * l2_warm_stop = nullptr;
 
+    // GGML_CUDA_SIDE_WARM (see ggml_cuda_side_warm): bytes of each weight already staged in this evaluation; a fork not joined yet
+    std::unordered_map<const void *, size_t> side_done;
+    bool         side_open    = false;
+    cudaEvent_t  side_ev[2]   = {};
+    uint32_t   * side_sink    = nullptr;
+
     // GGML_SCHED_BATCH_INPUTS=3: packed input uploads (ggml_backend_cuda_set_tensors_packed), two pinned/device slots
     char *      pack_host[2] = {};
     char *      pack_dev[2]  = {};

@@ -15,6 +15,8 @@
 #include "hc-fused.cuh"
 #include "unary.cuh"  // ggml_cuda_op_silu_single (the GDN conv fusion)
 
+#include <array>
+
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
 #include <cuda_bf16.h> // HIP/MUSA: vendors/*.h (via common.cuh) map the bf16 types
 #endif
@@ -46,6 +48,111 @@ static __device__ __forceinline__ uint2 hcf_q8_codes(const block_q8_0 * row, int
 static __device__ __forceinline__ float4 hcf_i8x4(uint32_t v) {
     return make_float4((float) (int8_t) v, (float) (int8_t) (v >> 8), (float) (int8_t) (v >> 16), (float) (int8_t) (v >> 24));
 }
+
+// one word of each 32-byte sector of the byte ranges, in order
+struct side_warm_args { const char * p[4]; size_t n[4]; int nr; uint32_t * sink; };
+static __global__ void k_side_warm(const side_warm_args w) {
+    const size_t step = (size_t) gridDim.x*blockDim.x;
+    const size_t i0   = (size_t) blockIdx.x*blockDim.x + threadIdx.x;
+    uint32_t acc = 0;
+    for (int r = 0; r < w.nr; ++r) {
+        const volatile uint32_t * p = (const volatile uint32_t *) w.p[r];
+        for (size_t i = i0; i < w.n[r]/32; i += step) {
+            acc ^= p[8*i];
+        }
+    }
+    if (acc == 0x5bd1e995u) {
+        *w.sink = acc; // keeps the loads
+    }
+}
+
+void ggml_cuda_side_warm_join(ggml_backend_cuda_context & ctx) {
+    if (ctx.side_open) {
+        CUDA_CHECK(cudaStreamWaitEvent(ctx.stream(), ctx.side_ev[1], 0));
+        ctx.side_open = false;
+    }
+}
+
+void ggml_cuda_side_warm(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int i, bool rec) {
+    static const std::array<size_t, 3> mib = [&ctx] {
+        std::array<int, 3> v = { 0, 0, 0 };
+        if (const char * e = getenv("GGML_CUDA_SIDE_WARM")) {
+            if (atoi(e) < 0) {
+                int l2 = 0;
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+                CUDA_CHECK(cudaDeviceGetAttribute(&l2, cudaDevAttrL2CacheSize, ctx.device));
+#endif
+                if (l2 >= 30 << 20) {
+                    v = { 16, 4, 8 }; // best or level with the best on a 5090, 5070 Ti and 5060 Ti (2026-12-26); untested on a smaller L2: off
+                }
+            } else {
+                sscanf(e, "%d,%d,%d", &v[0], &v[1], &v[2]);
+            }
+        }
+        return std::array<size_t, 3>{ (size_t) std::max(0, v[0]) << 20, (size_t) std::max(0, v[1]) << 20, (size_t) std::max(0, v[2]) << 20 };
+    }();
+    // blocks of 256 threads: the pace. Too fast slows the kernels beside it, too slow makes the join wait: 48 on a 5090 (170 SMs) and a 5070 Ti (70),
+    // 32 on a 5060 Ti (36)
+    static const int n_blk = getenv("GGML_CUDA_SIDE_WARM_BLK") ? std::max(1, atoi(getenv("GGML_CUDA_SIDE_WARM_BLK"))) :
+        std::max(1, std::min(48, ggml_cuda_info().devices[ctx.device].nsm*8/9));
+    if (mib[0] + mib[1] + mib[2] == 0 || ctx.curr_stream_no != 0) {
+        return;
+    }
+    side_warm_args w = {};
+    size_t left = 0;
+    bool ffn = false, first = true;
+    for (int k = i; k < cgraph->n_nodes && w.nr < 4; ++k) {
+        const ggml_tensor * t = cgraph->nodes[k];
+        if (t->op == GGML_OP_MOE_DOORBELL || t->op == GGML_OP_HOST_ADD) {
+            break; // the GPU-CPU split stages its own weights
+        }
+        ffn = ffn || t->op == GGML_OP_MUL_MAT_ID;
+        if (t->op != GGML_OP_MUL_MAT || ggml_nbytes(t->src[0]) < ((size_t) 4 << 20)) {
+            continue;
+        }
+        const ggml_tensor * q = t->src[0];
+        const ggml_backend_buffer_t buf = q->view_src ? q->view_src->buffer : q->buffer;
+        if (q->op != GGML_OP_NONE || !ggml_is_contiguous(q) || buf == nullptr || ggml_backend_buffer_is_host(buf) ||
+                ggml_backend_buffer_get_usage(buf) != GGML_BACKEND_BUFFER_USAGE_WEIGHTS) {
+            continue;
+        }
+        if (first) {
+            first = false;
+            left  = rec ? mib[2] : ffn ? mib[1] : mib[0];
+        }
+        size_t & done = ctx.side_done[q->data];
+        const size_t n = std::min(left, ggml_nbytes(q) - std::min(done, ggml_nbytes(q))) & ~(size_t) 127;
+        if (n > 0) {
+            w.p[w.nr] = (const char *) q->data + done;
+            w.n[w.nr] = n;
+            w.nr++;
+            done += n;
+            left -= n;
+        }
+        if (left < 128) {
+            break;
+        }
+    }
+    if (w.nr == 0) {
+        return;
+    }
+    ggml_cuda_side_warm_join(ctx);
+    if (ctx.side_sink == nullptr) {
+        CUDA_CHECK(cudaMalloc(&ctx.side_sink, sizeof(uint32_t)));
+        for (auto & e : ctx.side_ev) {
+            CUDA_CHECK(cudaEventCreateWithFlags(&e, cudaEventDisableTiming));
+        }
+    }
+    w.sink = ctx.side_sink;
+    cudaStream_t aux = ctx.stream(ctx.device, GGML_CUDA_MAX_STREAMS - 2);
+    CUDA_CHECK(cudaEventRecord(ctx.side_ev[0], ctx.stream()));
+    CUDA_CHECK(cudaStreamWaitEvent(aux, ctx.side_ev[0], 0));
+    k_side_warm<<<n_blk, 256, 0, aux>>>(w);
+    CUDA_CHECK(cudaGetLastError());
+    CUDA_CHECK(cudaEventRecord(ctx.side_ev[1], aux));
+    ctx.side_open = true;
+}
+
 
 // threads are split by stream (HCF_A_THREADS/HC per stream), so each thread keeps one sum of squares and one partial
 // dot per row and token; RPB rows per block: more rows per block means fewer blocks re-reading x, which matters as the
@@ -536,6 +643,7 @@ static int hc_mix_fuse_at(ggml_backend_cuda_context & ctx, ggml_cgraph * cgraph,
         return 0;
     }
     const size_t shb = R*nt*sizeof(float);
+    ggml_cuda_side_warm(ctx, cgraph, i, false);
 #define HCF_LAUNCH_A(NT, RPB, Q) \
     ggml_cuda_kernel_launch_own(hc_mix_a<NT, RPB, Q>, ggml_cuda_kernel_launch_params(ga, dim3(HCF_A_THREADS), (size_t) 0, st), pp, (float *) x->data, (const float *) mul->src[1]->data, \
         wd->data, wi_d, rs_tmp.get(), lo_d, inj_d, (int) n_embd, (int) R, n_rows_a, eps, sx_t, slo_t, sinj_t, dscale)
@@ -722,6 +830,7 @@ int ggml_cuda_gdn_conv_fuse(ggml_backend_cuda_context & ctx, ggml_cgraph * cgrap
         gcf_stage<<<(int) std::min<int64_t>((GCF_DCONV*C + 255)/256, 256), 256, 0, ctx.stream()>>>(st_d, x_d, b, (int) ((GCF_DCONV - 1)*C), (int) C);
         st_d = b; x_d = b + (GCF_DCONV - 1)*C;
     }
+    ggml_cuda_side_warm(ctx, cgraph, i, true);
     gdn_conv_fused<HD><<<(int) (C/HD), HD, 0, ctx.stream()>>>(st_d, x_d,
         (const float *) conv->src[1]->data, (float *) silu->data, (float *) sc[0]->data, (float *) sc[1]->data, tails,
         q_heads, k_heads, eq, ek, sq, bq, sk, bk);
@@ -1104,6 +1213,7 @@ int ggml_cuda_gdn_mid_fuse(ggml_backend_cuda_context & ctx, ggml_cgraph * cgraph
     int n4 = 0;
     for (int k = 0; k < m.a.n_cp; ++k) { n4 += m.a.cn[k]; }
     const ggml_cuda_kernel_launch_params lp(dim3(m.a.n_blocks + (n4 + HD - 1)/HD), dim3(HD), (size_t) 0, ctx.stream());
+    ggml_cuda_side_warm(ctx, cgraph, i, true);
     switch (m.nt) {
         case 1: ggml_cuda_kernel_launch_own(gdn_mid_fused<HD, 1>, lp, m.a); break;
         case 2: ggml_cuda_kernel_launch_own(gdn_mid_fused<HD, 2>, lp, m.a); break;

@@ -1091,6 +1091,12 @@ static void llama_sampler_greedy_backend_apply(
         struct ggml_tensor * candidates = ggml_reshape_2d(ctx, data->candidates, 1, ggml_nelements(data->candidates));
         curl = ggml_get_rows(ctx, candidates, curl);
         ggml_set_name(curl, "greedy_sampled_token");
+    } else {
+        // tandem: no filter before this one: hand back the picked token and its logit, not the logits of the whole vocabulary
+        // (1 MB to the host and a candidate list of every token, ~200 us per token with 248k tokens)
+        data->logits = ggml_get_rows(ctx, ggml_reshape_2d(ctx, logits, 1, ggml_nelements(logits)), curl);
+        ggml_set_name(data->logits, "greedy_logit");
+        data->candidates = curl;
     }
 
     data->sampled = curl;

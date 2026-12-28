@@ -2292,6 +2292,12 @@ void llama_context::set_embeddings_nextn(bool value, bool masked) {
         cparams.embeddings_nextn_dev = false;
         h_nextn_dev_alloc();
     }
+
+    // llama-moe: the output buffer now, not in the first prompt: 1 GiB of pinned RAM for Qwen4 with layer-major prompts took 1.2-1.5 s there (5070 Ti box)
+    if (value && !masked && !copy_experts.s_map && !copy_experts.s_read) {
+        synchronize();
+        output_reserve(n_seq_max());
+    }
 }
 
 void llama_context::set_embeddings_layer_inp(uint32_t lid, bool enable) {
@@ -4232,8 +4238,13 @@ uint32_t llama_context::output_reserve(int32_t n_outputs, uint32_t n_tokens) {
         (                                                                         backend_token_count) * sizeof(llama_token);
     // llama-moe: with an MTP head the buffer also holds embd_nextn (n_batch rows: 1 GiB of pinned memory for Qwen4 with layer-major
     // prompts), and the first round that verifies one more token than any before grew it, 0.2-0.4 s each: room for 8 outputs at once
-    const size_t alloc_size = !has_embd_nextn || n_outputs_max >= 8 ? new_size : new_size + (size_t) (8 - n_outputs_max)*
-        ((logits.size + embd.size + backend_float_count)*sizeof(float) + backend_token_count*sizeof(llama_token))/n_outputs_max;
+    // (and for a sampler attached later)
+    size_t alloc_size = new_size;
+    if (has_embd_nextn) {
+        const size_t row = ((has_logits ? n_vocab : 0) + (has_embd ? n_embd_out : 0) + 2*n_vocab)*sizeof(float) + (1 + n_vocab)*sizeof(llama_token);
+        const size_t fixed = (embd_nextn.size + embd_layer_inp_float_count)*sizeof(float);
+        alloc_size = std::max(new_size, fixed + (size_t) std::max<int64_t>(8, n_outputs_max)*row);
+    }
 
     // alloc only when more than the current capacity is required
     // TODO: also consider shrinking the buffer
