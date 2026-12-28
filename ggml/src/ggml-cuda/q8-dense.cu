@@ -73,8 +73,15 @@ static __device__ __forceinline__ void q8d_ld4(unsigned * r, const int8_t * p) {
 static __device__ __forceinline__ int q8d_sw(const int i, const int k) { return i*KP + (k ^ ((i & 7) << 4)); }
 #endif // BLACKWELL_MMA_AVAILABLE
 
+// older CUDA 12 compilers (12.6) refuse __grid_constant__ in the passes for cards before Volta, where the kernel is empty anyway (as CCCL's _CCCL_GRID_CONSTANT)
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+#define Q8D_GRID_CONSTANT __grid_constant__
+#else
+#define Q8D_GRID_CONSTANT
+#endif
+
 __launch_bounds__((NW + 1)*32, 1)
-static __global__ void mul_mat_q8_dense(const __grid_constant__ q8d_args p) {
+static __global__ void mul_mat_q8_dense(const Q8D_GRID_CONSTANT q8d_args p) {
 #ifdef BLACKWELL_MMA_AVAILABLE
     extern __shared__ __align__(1024) char q8d_mem[];
     q8d_slot * slot = (q8d_slot *) q8d_mem;
