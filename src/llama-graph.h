@@ -169,6 +169,7 @@ public:
     ggml_tensor * embd   = nullptr; // F32 [n_embd, n_batch]
     ggml_tensor * h      = nullptr; // F32 [n_embd_state, n_batch], the host input or the rows gathered with h_rows
     ggml_tensor * h_rows = nullptr; // I32 [n_batch], rows of the h_nextn device buffer of ctx_state_src, nullptr on the host path
+    bool h_vram = false;            // h points at rows already in VRAM (llm_graph_params::h_vram)
 
     // LLAMA_MTP_CHAIN (1-token graphs only): the graph reads these instead of tokens/h; set_input mirrors the host
     // inputs into them unless a chain is active (then the previous step wrote them on the device)
@@ -965,6 +966,10 @@ struct llm_graph_params {
     int32_t           il1   = -1;
     llm_graph_carry * carry = nullptr;
 
+    // the state rows of an MTP ubatch are already in VRAM, at this offset (null: host memory, an input as usual)
+    ggml_backend_buffer_t h_vram     = nullptr;
+    size_t                h_vram_off = 0;
+
     // return true if the "other" params would result in a graph with the same topology as with the current params
     //   having the same topology allows us to reuse the graph in some cases
     bool allow_reuse(const llm_graph_params & other) const {
@@ -1272,6 +1277,9 @@ struct llm_graph_context {
     const int32_t     lm_il0;
     const int32_t     lm_il1;     // resolved: n_layer when the params say -1
     llm_graph_carry * lm_carry;
+
+    const ggml_backend_buffer_t h_vram;
+    const size_t                h_vram_off;
 
     ggml_context * ctx0 = nullptr;
     ggml_cgraph  * gf   = nullptr;

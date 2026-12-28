@@ -282,6 +282,10 @@ llama_context::llama_context(
         }
     }
 
+    if (params.ctx_type == LLAMA_CONTEXT_TYPE_MTP) {
+        mtp_tgt = params.ctx_other;
+    }
+
     // TODO: more generic
     if (model.arch == LLM_ARCH_GEMMA4_ASSISTANT) {
         if (params.ctx_other == nullptr) {
@@ -1452,6 +1456,7 @@ void llama_context::sched_new(const sched_params & params) {
             backend_ptrs.data(), backend_buft.data(), backend_ptrs.size(), params.max_nodes, params.parallel, params.op_offload));
 
     ggml_backend_sched_set_copy_callback(sched.get(), sched_copy_experts, this);
+    ggml_backend_sched_set_placed_copy_callback(sched.get(), sched_placed_experts, this);
     ggml_backend_sched_set_realloc_callback(sched.get(), sched_graph_realloc, this);
     sched_main = sched.get();
 
@@ -2046,6 +2051,55 @@ void llama_context::output_embd_spans(const llama_ubatch & ubatch, ggml_tensor *
         auto & out = embd_span[spans[s].id];
         out.resize(n_row);
         ggml_backend_tensor_get_async(backend_embd, t_embd_span, out.data(), s*n_row*sizeof(float), n_row*sizeof(float));
+    }
+}
+
+float * llama_context::get_embeddings_nextn_lazy(llama_context * reader) {
+    // LLAMA_NEXTN_LAZY=0: off (wait for each prompt batch before the next one is prepared)
+    static const bool on = !getenv("LLAMA_NEXTN_LAZY") || atoi(getenv("LLAMA_NEXTN_LAZY")) != 0;
+    if (!on || !nextn_alt || mc || cparams.embeddings_nextn_masked) {
+        return nullptr;
+    }
+    nextn_reader = reader;
+    return embd_nextn.data;
+}
+
+bool llama_context::nextn_vram_begin(uint32_t n_tokens) {
+    nextn_vram_free();
+    // LLAMA_NEXTN_VRAM=0: off (the rows go to host memory and back: 32 KB a token for Qwen4, 5070 Ti: ~60 ms of a 16k prompt)
+    static const bool on = !getenv("LLAMA_NEXTN_VRAM") || atoi(getenv("LLAMA_NEXTN_VRAM")) != 0;
+    if (!on || nextn_run_reader == nullptr || embd_nextn.data == nullptr || !cparams.embeddings_nextn || cparams.embeddings_nextn_masked ||
+            cparams.pooling_type != LLAMA_POOLING_TYPE_NONE || n_tokens <= 64 || n_tokens <= nextn_run_reader->cparams.n_ubatch ||
+            nextn_run_reader->model.arch != LLM_ARCH_QWEN4EXP) {
+        return false;
+    }
+    ggml_backend_dev_t dev = model.dev_output();
+    if (dev == nullptr || ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_GPU || nextn_run_reader->model.dev_output() != dev) {
+        return false;
+    }
+    // the reader's compute buffers and temporaries need room beside it
+    const size_t size = ggml_row_size(GGML_TYPE_F32, model.hparams.n_embd_out())*((size_t) n_tokens + 1);
+    size_t dfree = 0, total = 0;
+    ggml_backend_dev_memory(dev, &dfree, &total);
+    if (dfree < size + ((size_t) 512 << 20)) {
+        return false;
+    }
+    nextn_vr.buf.reset(ggml_backend_buft_alloc_buffer(ggml_backend_dev_buffer_type(dev), size));
+    if (!nextn_vr.buf) {
+        return false;
+    }
+    nextn_vr.host   = embd_nextn.data - model.hparams.n_embd_out();
+    nextn_vr.n_rows = (int64_t) n_tokens + 1;
+    nextn_vr.lead   = false;
+    return true;
+}
+
+void llama_context::nextn_vram_free() {
+    if (nextn_vr.buf) {
+        synchronize();
+        nextn_run_reader->synchronize();
+        // graphs that point into the buffer are not reused
+        nextn_vr = {};
     }
 }
 
@@ -2787,6 +2841,12 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         // FIXME this call causes a crash if any model inputs were not used in the graph and were therefore not allocated
         llama_prof_lap("lap.d_reuse");
         lc_prof_reuse.~llama_prof_scope(); new (&lc_prof_reuse) llama_prof_scope("pu.set_inputs");
+        if (nextn_reader) {
+            // the previous batch may still run: the graph above was built meanwhile, from here on its memory is written
+            for (int i = 0; i < ggml_backend_sched_get_n_backends(sched.get()); ++i) {
+                ggml_backend_synchronize(ggml_backend_sched_get_backend(sched.get(), i));
+            }
+        }
         ggml_backend_sched_wait_input_copies(sched.get()); // GGML_SCHED_BATCH_INPUTS=2
         res->set_inputs(&ubatch);
 
@@ -3443,7 +3503,27 @@ int llama_context::decode_layer_major(llama_memory_context_i * mctx, uint32_t n_
                 GGML_ASSERT(backend_h != nullptr);
                 const uint32_t n_embd_h = model.hparams.n_embd_out();
                 GGML_ASSERT((offset + n_rows)*n_embd_h <= (int64_t) embd_nextn.size);
-                ggml_backend_tensor_get_async(backend_h, t_h_nextn, embd_nextn.data + offset*n_embd_h, 0, n_rows*n_embd_h*sizeof(float));
+                const size_t rb = n_embd_h*sizeof(float);
+                if (k == 0) {
+                    nextn_vram_begin(n_tokens_all);
+                }
+                if (nextn_vr.buf) {
+                    GGML_ASSERT(t_h_nextn->type == GGML_TYPE_F32 && ggml_is_contiguous(t_h_nextn) && ggml_nbytes(t_h_nextn) == n_rows*rb);
+                    ggml_tensor dt = *t_h_nextn;
+                    dt.buffer    = nextn_vr.buf.get();
+                    dt.data      = (char *) ggml_backend_buffer_get_base(nextn_vr.buf.get()) + (offset + 1)*rb;
+                    dt.view_src  = nullptr;
+                    dt.view_offs = 0;
+                    dt.extra     = nullptr;
+                    ggml_backend_tensor_copy_async(backend_h, backend_h, t_h_nextn, &dt);
+                    const int64_t n_first = std::min<int64_t>(n_rows, 64 - offset);
+                    if (n_first > 0) {
+                        ggml_backend_tensor_get_async(backend_h, t_h_nextn, embd_nextn.data + offset*n_embd_h, 0, n_first*rb);
+                    }
+                    ggml_backend_tensor_get_async(backend_h, t_h_nextn, embd_nextn.data + (offset + n_rows - 1)*n_embd_h, (n_rows - 1)*rb, rb);
+                } else {
+                    ggml_backend_tensor_get_async(backend_h, t_h_nextn, embd_nextn.data + offset*n_embd_h, 0, n_rows*rb);
+                }
                 if (!masked) {
                     GGML_ASSERT(ubs[k].data && ubs[k].data->batch_idxs.size() == ubs[k].n_tokens);
                     GGML_ASSERT(embd_batch_idxs.size() == (size_t) n_tokens_prev);
@@ -3499,6 +3579,21 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
             lc_od_dbg_free("pool trimmed", ctx, (int) ctx->cparams.ctx_type, n);
         }
     };
+    nextn_vram_free();   // the last prompt's rows, before their (lent) memory is needed again
+    if (mtp_tgt && mtp_tgt->nextn_vr.buf && mtp_tgt->nextn_run_reader == this && !mtp_tgt->nextn_vr.lead && !batch_inp.tokens.empty() &&
+            batch_inp.tokens[0].state_ref == mtp_tgt->nextn_vr.host) {
+        // the caller has written the row in front of the batch by now
+        ggml_tensor t = {};
+        t.type   = GGML_TYPE_F32;
+        t.ne[0]  = model.hparams.n_embd_out();
+        t.ne[1]  = t.ne[2] = t.ne[3] = 1;
+        t.nb[0]  = sizeof(float);
+        t.nb[1]  = t.nb[2] = t.nb[3] = t.ne[0]*sizeof(float);
+        t.buffer = mtp_tgt->nextn_vr.buf.get();
+        t.data   = ggml_backend_buffer_get_base(t.buffer);
+        ggml_backend_tensor_set(&t, mtp_tgt->nextn_vr.host, 0, t.nb[1]);
+        mtp_tgt->nextn_vr.lead = true;
+    }
     static const bool pool_trim_on = (getenv("LLAMA_KV_ONDEMAND") && atoi(getenv("LLAMA_KV_ONDEMAND")) != 0) ||
         llama_lm_carry_vram_mib() > 0;
     // more than 64 tokens: prompt work only (decode steps carry at most a few drafts); the MTP draft passes over a prompt in
@@ -3525,13 +3620,15 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         }
     };
     mtp_ub_guard mug { this, 0 };
+    // the cache that lent its slots: the shared one, or the target's own (a draft head that is all in VRAM)
+    llama_moe_cache * const mtp_lmc = mc ? mc : mtp_tgt ? mtp_tgt->mc : nullptr;
     // the target's prompt is done: its staged layer goes first; then room for this context's staged layer and larger compute
     // buffers (~330 MiB at 1024 tokens), else the pass keeps its small ubatches (a deep context leaves little to lend)
     const auto mtp_lent_room = [&]() {
-        if (moe_cache_src) {
-            auto & src = moe_cache_src->copy_experts;
+        if (mtp_tgt) {
+            auto & src = mtp_tgt->copy_experts;
             if (src.ovl_be && src.ovl_size > 0) {
-                moe_cache_src->synchronize();
+                mtp_tgt->synchronize();
                 if (src.s_thread.joinable()) {
                     src.s_wait_all();
                 }
@@ -3545,7 +3642,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
             if (dev && ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_GPU) {
                 size_t dfree = 0, total = 0;
                 ggml_backend_dev_memory(dev, &dfree, &total);
-                return dfree >= stream_bytes + ((size_t) 448 << 20);
+                return dfree >= stream_bytes + ((size_t) 448 << 20)*std::max<size_t>(1, mtp_ub_lent/1024);
             }
         }
         return false;
@@ -3553,8 +3650,8 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
     if (mtp_held_ub > 0) {
         mug.ub_small = mtp_held_ub; // the next call of a held pass: already at the larger ubatch
         mtp_held_ub  = 0;
-    } else if (mtp_ub_lent > cparams.n_ubatch && cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP && mc && batch_inp.tokens.size() > cparams.n_ubatch &&
-            !mc->flex_in() && mc->flex_size() > 0 && mtp_lent_room()) {
+    } else if (mtp_ub_lent > cparams.n_ubatch && cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP && mtp_lmc && batch_inp.tokens.size() > cparams.n_ubatch &&
+            !mtp_lmc->flex_in() && mtp_lmc->flex_size() > 0 && mtp_lent_room()) {
         mug.ub_small = cparams.n_ubatch;
         cparams.n_ubatch = std::min<uint32_t>(mtp_ub_lent, cparams.n_batch);
         sched_need_reserve = true;
@@ -3842,6 +3939,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
     }
 
     // reserve output buffer
+    nextn_gen++;
     if (output_reserve(n_outputs_all, n_tokens_all) < n_outputs_all) {
         LLAMA_LOG_ERROR("%s: could not reserve space for batch with %d outputs\n", __func__, n_outputs_all);
         return -2;
@@ -4065,6 +4163,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
                 float * embd_nextn_out = embd_nextn.data + offset*n_embd;
 
                 GGML_ASSERT((offset + n_rows)*n_embd <= (int64_t) embd_nextn.size);
+                if (nextn_reader) { nextn_reader->synchronize(); }   // its last decode read these rows, long ago
                 ggml_backend_tensor_get_async(backend_h, t_h_nextn, embd_nextn_out, 0, n_rows*n_embd*sizeof(float));
                 extract_all_idxs = extract_all_idxs || !masked;
             }
@@ -4212,7 +4311,16 @@ uint32_t llama_context::output_reserve(int32_t n_outputs, uint32_t n_tokens) {
         // where the RAM is short; else n_batch at once (growing it for each longer prompt cost ~0.15 s at 16k)
         const bool ram_short = copy_experts.s_map || copy_experts.s_read;
         embd_nextn.size = (size_t) n_embd_out * (ram_short ? std::min<size_t>(n_batch, GGML_PAD(std::max<size_t>(n_tokens, (size_t) n_outputs_max), 1024)) : n_batch);
+        // two sets of rows, used in turn: the draft reads a prompt batch's rows while the next batch runs (5 ms of copying per 2048 Qwen4 tokens
+        // with the GPU idle). LLAMA_NEXTN_ALT=0: off
+        static const bool alt = !getenv("LLAMA_NEXTN_ALT") || atoi(getenv("LLAMA_NEXTN_ALT")) != 0;
+        nextn_alt = alt && !ram_short && n_batch <= 4096;
+    } else {
+        nextn_alt = false;
     }
+    // unmasked: one more row in front of each set, for the caller (the draft puts the row before the batch's first one there: one block of rows)
+    const size_t nextn_lead  = has_embd_nextn && !cparams.embeddings_nextn_masked ? n_embd_out : 0;
+    const size_t nextn_space = (embd_nextn.size + nextn_lead) * (nextn_alt ? 2 : 1);
 
     for (bool enabled : cparams.embeddings_layer_inp) {
         if (enabled && !cparams.embeddings_layer_inp_dev) {
@@ -4234,7 +4342,7 @@ uint32_t llama_context::output_reserve(int32_t n_outputs, uint32_t n_tokens) {
 
     const size_t prev_size = buf_output ? ggml_backend_buffer_get_size(buf_output.get()) : 0;
     const size_t new_size  =
-        (logits.size + embd.size + embd_nextn.size + embd_layer_inp_float_count + backend_float_count) * sizeof(float) +
+        (logits.size + embd.size + nextn_space + embd_layer_inp_float_count + backend_float_count) * sizeof(float) +
         (                                                                         backend_token_count) * sizeof(llama_token);
     // llama-moe: with an MTP head the buffer also holds embd_nextn (n_batch rows: 1 GiB of pinned memory for Qwen4 with layer-major
     // prompts), and the first round that verifies one more token than any before grew it, 0.2-0.4 s each: room for 8 outputs at once
@@ -4242,7 +4350,7 @@ uint32_t llama_context::output_reserve(int32_t n_outputs, uint32_t n_tokens) {
     size_t alloc_size = new_size;
     if (has_embd_nextn) {
         const size_t row = ((has_logits ? n_vocab : 0) + (has_embd ? n_embd_out : 0) + 2*n_vocab)*sizeof(float) + (1 + n_vocab)*sizeof(llama_token);
-        const size_t fixed = (embd_nextn.size + embd_layer_inp_float_count)*sizeof(float);
+        const size_t fixed = (nextn_space + embd_layer_inp_float_count)*sizeof(float);
         alloc_size = std::max(new_size, fixed + (size_t) std::max<int64_t>(8, n_outputs_max)*row);
     }
 
@@ -4259,6 +4367,7 @@ uint32_t llama_context::output_reserve(int32_t n_outputs, uint32_t n_tokens) {
             synchronize();
 
             // TODO: not needed?
+            if (nextn_alt) { buf_output_prev = std::move(buf_output); }
             buf_output = nullptr;
             logits.data = nullptr;
             embd.data = nullptr;
@@ -4295,8 +4404,8 @@ uint32_t llama_context::output_reserve(int32_t n_outputs, uint32_t n_tokens) {
     embd = has_embd ? buffer_view<float>{(float *) (base + offset), embd.size} : buffer_view<float>{nullptr, 0};
     offset += embd.size * sizeof(float);
 
-    embd_nextn = has_embd_nextn ? buffer_view<float>{(float *) (base + offset), embd_nextn.size} : buffer_view<float>{nullptr, 0};
-    offset += embd_nextn.size * sizeof(float);
+    embd_nextn = has_embd_nextn ? buffer_view<float>{(float *) (base + offset) + nextn_lead + (nextn_alt && (nextn_gen & 1) ? embd_nextn.size + nextn_lead : 0), embd_nextn.size} : buffer_view<float>{nullptr, 0};
+    offset += nextn_space * sizeof(float);
 
     for (uint32_t il = 0; il < embd_layer_inp.size(); ++il) {
         if (cparams.embeddings_layer_inp[il] && !cparams.embeddings_layer_inp_dev) {
@@ -4577,6 +4686,7 @@ bool llama_context::graph_pool_swap(const llama_ubatch & ubatch, const llama_mem
             slot->sched.reset(ggml_backend_sched_new(backend_ptrs.data(), backend_buft.data(), backend_ptrs.size(),
                 gf_res_reserve->get_max_nodes(), cparams.pipeline_parallel, cparams.op_offload));
             ggml_backend_sched_set_copy_callback(slot->sched.get(), sched_copy_experts, this);
+            ggml_backend_sched_set_placed_copy_callback(slot->sched.get(), sched_placed_experts, this);
             ggml_backend_sched_set_realloc_callback(slot->sched.get(), sched_graph_realloc, this);
         }
         if (!slot->res) {
@@ -4742,6 +4852,19 @@ llm_graph_params llama_context::graph_params(
                       const llama_ubatch & ubatch,
             const llama_memory_context_i * mctx,
                           llm_graph_type   gtype) const {
+    // the ubatch's state rows are in VRAM: see nextn_vram
+    ggml_backend_buffer_t h_vram     = nullptr;
+    size_t                h_vram_off = 0;
+    if (mtp_tgt && mtp_tgt->nextn_vr.buf && ubatch.embd_state) {
+        const auto &  v  = mtp_tgt->nextn_vr;
+        const int64_t ne = model.hparams.n_embd_out();
+        if (ubatch.embd_state >= v.host && ubatch.embd_state < v.host + v.n_rows*ne) {
+            const int64_t row = (ubatch.embd_state - v.host)/ne;
+            GGML_ASSERT(v.lead && v.host + row*ne == ubatch.embd_state && row + ubatch.n_tokens <= v.n_rows);
+            h_vram     = v.buf.get();
+            h_vram_off = row*ne*sizeof(float);
+        }
+    }
     return {
         /*.model       =*/ &model,
         /*.cparams     =*/ cparams,
@@ -4767,6 +4890,8 @@ llm_graph_params llama_context::graph_params(
         /*.il0         =*/ lm_il0,
         /*.il1         =*/ lm_il1,
         /*.carry       =*/ lm_carry,
+        /*.h_vram      =*/ h_vram,
+        /*.h_vram_off  =*/ h_vram_off,
     };
 }
 
@@ -4863,6 +4988,14 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
         return false;
     }
     const ggml_tensor * node = ggml_graph_node(graph, 0);
+    if (dst->buffer != nullptr && st.ovl_size > 0 && std::find(st.ovl_buf, st.ovl_buf + st.n_sbuf, dst->buffer) != st.ovl_buf + st.n_sbuf) {
+        // a placed copy (sched_placed_experts): any node of the split
+        const auto it = lctx->stream_map.find(src);
+        GGML_ASSERT(it != lctx->stream_map.end() && !lctx->mc->flex_in() && "MoE layer streaming: a placed weight outside a streamed batch");
+        for (int i = 0; i < ggml_graph_n_nodes(graph) && node->src[0] != dst; ++i) {
+            node = ggml_graph_node(graph, i);
+        }
+    }
     if (node->op != GGML_OP_MUL_MAT_ID || node->src[0] != dst) {
         return false;
     }
@@ -5377,14 +5510,9 @@ void llama_context::stream_bounce(size_t n_jobs, const std::function<void(size_t
     st.bnc_us += (double) (ggml_time_us() - t0);
 }
 
-// layer streaming, the copy callback for a whole host expert tensor of stream layer li: at the layer's first tensor, the copy
-// stream uploads the next layer into the other staging buffer after the compute queued so far (this layer's attention; the
-// layer two back, the buffer's previous user, is done by then), and the compute stream waits for this layer's upload (issued
-// one layer ago, or now for the graph's first layer). The tensor's copy points into the staging buffer. No host wait.
-bool llama_context::stream_copy(ggml_backend_t backend, int32_t li, size_t off, ggml_tensor * dst) {
+// layer streaming: the staging buffers, allocated in the lent memory at a prompt's first use
+void llama_context::stream_staging(ggml_backend_t backend, ggml_backend_buffer_type_t buft) {
     auto & st = copy_experts;
-    const int64_t t_cb0 = ggml_time_us();
-    struct tmr { copy_experts_info & st; int64_t t0; ~tmr() { st.ovl_t_cb += ggml_time_us() - t0; } } tm_{ st, t_cb0 };
     if (st.ovl_size < stream_bytes) {
         if (st.s_thread.joinable()) {
             st.s_wait_all();
@@ -5394,12 +5522,55 @@ bool llama_context::stream_copy(ggml_backend_t backend, int32_t li, size_t off, 
         st.ovl_free();
         for (int i = 0; i < st.n_sbuf; ++i) {
             auto & b = st.ovl_buf[i];
-            b = ggml_backend_buft_alloc_buffer(ggml_backend_buffer_get_type(dst->buffer), stream_bytes);
+            b = ggml_backend_buft_alloc_buffer(buft, stream_bytes);
             GGML_ASSERT(b != nullptr && "MoE layer streaming: staging buffer");
+            ggml_backend_buffer_set_usage(b, GGML_BACKEND_BUFFER_USAGE_COMPUTE);   // MMQ clears the padding past a weight there
             ggml_backend_buffer_clear(b, 0);   // the MMQ row padding past each tensor reads zeros
         }
         st.ovl_size = stream_bytes;
     }
+}
+
+// see ggml_backend_sched_set_placed_copy_callback: a streamed layer's expert weights are used where stream_upload puts them (stream_copy sets the
+// address of each), so the graph reserves no copies for them, and the layer's gate, up and down multiplications stay in one split: gate and up
+// can run as one kernel, their sort by expert serves down too. LLAMA_MOE_STREAM_PLACED=0: off
+bool llama_context::sched_placed_experts(const ggml_tensor * node, const ggml_tensor * src, int64_t * group, ggml_backend_buffer_t * buffer, void ** data, void * user_data) {
+    static const bool on = !getenv("LLAMA_MOE_STREAM_PLACED") || atoi(getenv("LLAMA_MOE_STREAM_PLACED")) != 0;
+    auto * lctx = (llama_context *) user_data;
+    auto & st = lctx->copy_experts;
+    if (!on || node->op != GGML_OP_MUL_MAT_ID || node->src[0] != src || node->src[2] == nullptr || lctx->model.arch == LLM_ARCH_INKLING2_LOOP ||
+            lctx->stream_bytes == 0 || st.ovl_be == nullptr || !lctx->mc || lctx->mc->flex_in() || node->src[2]->ne[1] <= lctx->moe_chunks->max_tokens) {
+        return false;
+    }
+    const auto it = lctx->stream_map.find(src);
+    if (it == lctx->stream_map.end()) {
+        return false;
+    }
+    ggml_backend_t be = nullptr;
+    for (auto * b : lctx->backend_ptrs) {
+        if (ggml_backend_get_device(b) == ggml_backend_get_device(st.ovl_be)) {
+            be = b;
+        }
+    }
+    if (be == nullptr) {
+        return false;
+    }
+    lctx->stream_staging(be, ggml_backend_get_default_buffer_type(be));
+    *group  = it->second.first;
+    *buffer = st.ovl_buf[it->second.first % st.n_sbuf];
+    *data   = (char *) ggml_backend_buffer_get_base(*buffer) + it->second.second;
+    return true;
+}
+
+// layer streaming, the copy callback for a whole host expert tensor of stream layer li: at the layer's first tensor, the copy
+// stream uploads the next layer into the other staging buffer after the compute queued so far (this layer's attention; the
+// layer two back, the buffer's previous user, is done by then), and the compute stream waits for this layer's upload (issued
+// one layer ago, or now for the graph's first layer). The tensor's copy points into the staging buffer. No host wait.
+bool llama_context::stream_copy(ggml_backend_t backend, int32_t li, size_t off, ggml_tensor * dst) {
+    auto & st = copy_experts;
+    const int64_t t_cb0 = ggml_time_us();
+    struct tmr { copy_experts_info & st; int64_t t0; ~tmr() { st.ovl_t_cb += ggml_time_us() - t0; } } tm_{ st, t_cb0 };
+    stream_staging(backend, ggml_backend_buffer_get_type(dst->buffer));
     if (!st.s_thread.joinable()) {
         st.s_work = [this, backend](int32_t l, int b) {
             static const bool tr = getenv("LLAMA_LM_TRACE") && atoi(getenv("LLAMA_LM_TRACE")) != 0;
@@ -7006,6 +7177,18 @@ llama_memory_t llama_get_memory(const struct llama_context * ctx) {
     }
 
     return ctx->get_memory();
+}
+
+int64_t llama_get_embeddings_nextn_gen(llama_context * ctx) {
+    return ctx->nextn_alt ? ctx->nextn_gen : -1;
+}
+
+void llama_set_embeddings_nextn_run_reader(llama_context * ctx, llama_context * reader) {
+    ctx->nextn_run_reader = reader;
+}
+
+float * llama_get_embeddings_nextn_lazy(llama_context * ctx, llama_context * reader) {
+    return ctx->get_embeddings_nextn_lazy(reader);
 }
 
 float * llama_get_embeddings_nextn(llama_context * ctx) {

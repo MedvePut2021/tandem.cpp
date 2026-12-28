@@ -234,6 +234,11 @@ void llm_graph_input_embd_h::set_input(const llama_ubatch * ubatch) {
         return;
     }
 
+    if (h_vram) {
+        GGML_ASSERT(!chain_tok);
+        return;
+    }
+
     GGML_ASSERT(ubatch->embd_state && "this graph requires a state embedding, see llama_batch_ext_set_embd_state()");
     GGML_ASSERT(n_embd_state == h->ne[0]);
 
@@ -247,7 +252,7 @@ void llm_graph_input_embd_h::set_input(const llama_ubatch * ubatch) {
 }
 
 bool llm_graph_input_embd_h::can_reuse(const llm_graph_params & params) {
-    bool res = true;
+    bool res = !h_vram && params.h_vram == nullptr;
 
     res &= (!params.ubatch.token)      || (tokens && tokens->ne[0] == params.ubatch.n_tokens);
     res &= (!params.ubatch.embd)       || (embd   && embd->ne[1]   == params.ubatch.n_tokens);
@@ -1832,6 +1837,8 @@ llm_graph_context::llm_graph_context(const llm_graph_params & params) :
     lm_il0           (params.il0),
     lm_il1           (params.il1 < 0 ? (int32_t) hparams.n_layer() : params.il1),
     lm_carry         (params.carry),
+    h_vram           (params.h_vram),
+    h_vram_off       (params.h_vram_off),
     ctx0             (res->get_ctx()),
     gf               (res->get_gf()) {
         res->set_params(params);
@@ -3635,6 +3642,14 @@ ggml_tensor * llm_graph_context::build_inp_embd_state(llm_graph_input_embd_h * i
     }
 
     ggml_tensor * h = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, n_embd_state, n_tokens);
+    if (h_vram) {
+        // as a carry in VRAM: the tensor is that memory, no input and no copy
+        ggml_set_name(h, "mtp_h_vram");
+        h->buffer = h_vram;
+        h->data   = (char *) ggml_backend_buffer_get_base(h_vram) + h_vram_off;
+        inp->h_vram = true;
+        return h;
+    }
     ggml_set_input(h);
     ggml_set_name(h, "mtp_h_input");
 

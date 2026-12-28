@@ -107,6 +107,22 @@ struct llama_context {
     float * get_embeddings_span(int32_t span);
 
     float * get_embeddings_nextn();
+    int64_t nextn_gen   = 0;      // decodes with alternating nextn buffers, see output_reserve()
+    bool    nextn_alt   = false;
+    llama_context * nextn_reader = nullptr; // see llama_get_embeddings_nextn_lazy()
+    float * get_embeddings_nextn_lazy(llama_context * reader);
+    // a layer-major prompt's nextn rows left in VRAM for the reader, see llama_set_embeddings_nextn_run_reader(): row 0 is the one in front of the
+    // batch's first (host memory until the reader's decode uploads it), then the batch's
+    struct nextn_vram {
+        ggml_backend_buffer_ptr buf;
+        const float * host   = nullptr;   // the host address of row 0
+        int64_t       n_rows = 0;
+        bool          lead   = false;     // row 0 uploaded
+    } nextn_vr;
+    llama_context * nextn_run_reader = nullptr;
+    bool nextn_vram_begin(uint32_t n_tokens);
+    void nextn_vram_free();
+    ggml_backend_buffer_ptr buf_output_prev; // the output buffer before a reallocation: its rows may still be read
     float * get_embeddings_nextn_ith(int32_t i);
 
     float * get_embeddings_layer_inp(uint32_t lid);
@@ -373,6 +389,7 @@ private:
     llama_moe_cache_ptr moe_cache;
     // LLAMA_MTP_SHARE_CACHE=1: an MTP draft context runs its experts through this context's cache (the target's)
     llama_context * moe_cache_src = nullptr;
+    llama_context * mtp_tgt = nullptr;   // an MTP draft context's target
     llama_moe_cache * mc = nullptr;
     uint64_t moe_gate_seen = 0;   // the MoE cache gate changes this context's graphs have seen // the cache this context runs through: its own, or moe_cache_src's
     std::map<ggml_backend_dev_t, size_t> moe_cache_dev_budget; // auto size with several GPUs: each GPU's share of the cache
@@ -455,6 +472,8 @@ private:
     std::unordered_map<const ggml_tensor *, std::pair<int32_t, size_t>> stream_map;     // tensor -> layer, offset
     size_t   stream_bytes = 0;  // one staging buffer (the largest layer), 0: off
     bool stream_copy(ggml_backend_t backend, int32_t li, size_t off, ggml_tensor * dst);
+    void stream_staging(ggml_backend_t backend, ggml_backend_buffer_type_t buft);
+    static bool sched_placed_experts(const ggml_tensor * node, const ggml_tensor * src, int64_t * group, ggml_backend_buffer_t * buffer, void ** data, void * user_data);
     void stream_upload(ggml_backend_t backend, int32_t li, int b);
     void moe_flex_step(uint32_t n_tokens);
 

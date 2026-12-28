@@ -1399,3 +1399,5 @@ struct common_prompt_checkpoint {
 // lc-: hands the buffers of a checkpoint about to be erased to a small pool; update_tgt/update_dft take a pooled buffer of the
 // same size instead of a fresh one, which costs ~44 ms per 112 MiB to fault in and zero (asrok)
 void common_prompt_checkpoint_recycle(common_prompt_checkpoint & cur);
+// llama-moe: have count buffers of n bytes ready for the next checkpoints, their pages in memory (call it while idle)
+void common_prompt_checkpoint_prepare(size_t n, int count);

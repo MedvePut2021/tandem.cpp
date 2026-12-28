@@ -406,6 +406,13 @@ extern "C" {
     // Set a callback to be called when the inputs weights of a split are being copied
     GGML_API void                 ggml_backend_sched_set_copy_callback(ggml_backend_sched_t sched, ggml_backend_sched_copy_callback callback, void * user_data);
 
+    // tandem.cpp: a weight in host memory whose device copy the application places itself (its copy callback uploads it and may move the copy's data
+    // pointer): asked for each such weight of a node when the graph is split. Returns the copy's buffer and address, no memory is reserved for it;
+    // consecutive nodes with weights of the same group (>= 0) stay in one split. False: the scheduler's own copy
+    typedef bool (*ggml_backend_sched_placed_copy_callback)(const struct ggml_tensor * node, const struct ggml_tensor * weight,
+                                                            int64_t * group, ggml_backend_buffer_t * buffer, void ** data, void * user_data);
+    GGML_API void                 ggml_backend_sched_set_placed_copy_callback(ggml_backend_sched_t sched, ggml_backend_sched_placed_copy_callback callback, void * user_data);
+
     // Set a callback to be called when the compute buffers of a graph are being reallocated
     GGML_API void                 ggml_backend_sched_set_realloc_callback(ggml_backend_sched_t sched, ggml_backend_sched_realloc_callback callback, void * user_data);
 

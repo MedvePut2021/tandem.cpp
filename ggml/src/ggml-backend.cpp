@@ -1183,6 +1183,8 @@ static bool ggml_is_view_op(enum ggml_op op) {
 #define GGML_SCHED_MAX_COPIES 4
 #endif
 
+static bool ggml_backend_sched_is_host_weight(const struct ggml_tensor * t);
+
 struct ggml_backend_sched_split {
     int backend_id;
     int i_start;
@@ -1256,6 +1258,8 @@ struct ggml_backend_sched {
 
     ggml_backend_sched_copy_callback callback_copy;
     void * callback_copy_user_data;
+    ggml_backend_sched_placed_copy_callback callback_placed;
+    void * callback_placed_user_data;
 
     ggml_backend_sched_realloc_callback callback_realloc;
     void * callback_realloc_user_data;
@@ -1758,6 +1762,11 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
         split->n_inputs = 0;
         int cur_backend_id = split->backend_id;
         bool split_has_nodes = false;
+        int64_t placed_group = -1;   // the group of placed copies (ggml_backend_sched_set_placed_copy_callback) the current split holds
+        const auto placed = [&](const struct ggml_tensor * node, const struct ggml_tensor * src, int64_t * group, ggml_backend_buffer_t * buf, void ** data) {
+            return sched->callback_placed != NULL && sched->callback_copy != NULL && sched->n_copies == 1 && ggml_backend_sched_is_host_weight(src) &&
+                sched->callback_placed(node, src, group, buf, data, sched->callback_placed_user_data);
+        };
         for (; i < graph->n_nodes; i++) {
             struct ggml_tensor * node = graph->nodes[i];
 
@@ -1783,6 +1792,10 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
                     if (src->buffer != NULL && src->buffer->usage == GGML_BACKEND_BUFFER_USAGE_WEIGHTS) {
                         int src_backend_id = tensor_backend_id(src);
                         if (src_backend_id != cur_backend_id && !ggml_backend_sched_buffer_supported(sched, src, cur_backend_id)) {
+                            int64_t group = -1; ggml_backend_buffer_t buf = NULL; void * data = NULL;
+                            if (placed_group >= 0 && placed(node, src, &group, &buf, &data) && group == placed_group) {
+                                continue;
+                            }
                             need_new_split = true;
                             break;
                         }
@@ -1808,6 +1821,7 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
                 split->i_start = i;
                 split->n_inputs = 0;
                 cur_backend_id = node_backend_id;
+                placed_group = -1;
             }
             split_has_nodes = true;
 
@@ -1826,8 +1840,17 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
                     // create a copy of the input in the split's backend
                     if (tensor_id_copy(src_id, cur_backend_id, 0) == NULL) {
                         ggml_backend_t backend = sched->backends[cur_backend_id];
+                        int64_t group = -1; ggml_backend_buffer_t placed_buf = NULL; void * placed_data = NULL;
+                        const bool is_placed = placed(node, src, &group, &placed_buf, &placed_data);
+                        if (is_placed) {
+                            placed_group = group;
+                        }
                         for (int c = 0; c < sched->n_copies; c++) {
                             struct ggml_tensor * tensor_copy = ggml_dup_tensor_layout(sched->ctx, src);
+                            if (is_placed) {
+                                tensor_copy->buffer = placed_buf;    // ggml-alloc leaves it alone
+                                tensor_copy->data   = placed_data;
+                            }
                             ggml_format_name(tensor_copy, "%s#%s#%d", ggml_backend_name(backend), src->name, c);
                             if (sched->n_copies > 1) {
                                 ggml_set_input(tensor_copy);
@@ -2149,11 +2172,26 @@ static bool ggml_backend_sched_alloc_splits(ggml_backend_sched_t sched) {
 
         // the re-allocation may cause the split inputs to be moved to a different address
         // synchronize without ggml_backend_sched_synchronize to avoid changing cur_copy
-        for (int i = 0; i < sched->n_backends; i++) {
-            ggml_backend_synchronize(sched->backends[i]);
+        // tandem.cpp: with queued inputs (GGML_SCHED_BATCH_INPUTS >= 2) a new layout in the same buffers needs no wait: the copies and the graph run
+        // behind the previous graph, and the host writes inputs only after ggml_backend_sched_wait_input_copies. Only a buffer that has to grow is
+        // freed, so only then: a layer-major prompt changes its layout with every ubatch of a sparse attention layer. GGML_SCHED_REALLOC_SYNC=1: always
+        static const bool queued = getenv("GGML_SCHED_BATCH_INPUTS") != nullptr && atoi(getenv("GGML_SCHED_BATCH_INPUTS")) >= 2 &&
+            !(getenv("GGML_SCHED_REALLOC_SYNC") != nullptr && atoi(getenv("GGML_SCHED_REALLOC_SYNC")) != 0);
+        const auto sync = [](void * data) {
+            auto * s = (ggml_backend_sched_t) data;
+            for (int i = 0; i < s->n_backends; i++) {
+                ggml_backend_synchronize(s->backends[i]);
+            }
+        };
+        const bool lazy = queued && sched->n_copies == 1;
+        if (!lazy) {
+            sync(sched);
         }
 
-        if (!ggml_gallocr_reserve_n(sched->galloc, &sched->graph, sched->node_backend_ids, sched->leaf_backend_ids)) {
+        ggml_gallocr_set_free_callback(sched->galloc, lazy ? (void (*)(void *)) sync : NULL, sched);
+        const bool reserved = ggml_gallocr_reserve_n(sched->galloc, &sched->graph, sched->node_backend_ids, sched->leaf_backend_ids);
+        ggml_gallocr_set_free_callback(sched->galloc, NULL, NULL);
+        if (!reserved) {
             GGML_LOG_ERROR("%s: failed to reserve graph buffers\n", __func__);
             return false;
         }
@@ -2821,6 +2859,12 @@ void ggml_backend_sched_set_eval_callback(ggml_backend_sched_t sched, ggml_backe
     GGML_ASSERT(sched);
     sched->callback_eval = callback;
     sched->callback_eval_user_data = user_data;
+}
+
+void ggml_backend_sched_set_placed_copy_callback(ggml_backend_sched_t sched, ggml_backend_sched_placed_copy_callback callback, void * user_data) {
+    GGML_ASSERT(sched);
+    sched->callback_placed = callback;
+    sched->callback_placed_user_data = user_data;
 }
 
 void ggml_backend_sched_set_copy_callback(ggml_backend_sched_t sched, ggml_backend_sched_copy_callback callback, void * user_data) {

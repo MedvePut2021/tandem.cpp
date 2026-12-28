@@ -489,7 +489,10 @@ static void ggml_cuda_op_gated_delta_net_impl(
     if (!src_pend) {
         ggml_cuda_gdn_mma_args args = ggml_cuda_gdn_mma_args_from_tensor(dst);
         args.state_out = state_d;
-        if (ggml_cuda_gdn_mma_launch(ctx.device, args, stream)) {
+        const size_t             n_scratch = ggml_cuda_gdn_pipe_size(ctx.device, args);
+        ggml_cuda_pool_alloc<uint8_t> scratch(ctx.pool());
+        if (n_scratch) { scratch.alloc(n_scratch); }
+        if (ggml_cuda_gdn_mma_launch(ctx.device, args, stream, n_scratch ? scratch.get() : nullptr)) {
             return;
         }
     } else if (!rep.keep && rep.st[0] == nullptr) {
@@ -502,7 +505,10 @@ static void ggml_cuda_op_gated_delta_net_impl(
             gdn_replay_args rep_only = rep;
             rep_only.keep = true;
             GDN_LAUNCH_N(false, false, true, 0, rep_only);
-            ggml_cuda_gdn_mma_launch(ctx.device, args, stream);
+            const size_t n_scratch = ggml_cuda_gdn_pipe_size(ctx.device, args);
+            ggml_cuda_pool_alloc<uint8_t> scratch(ctx.pool());
+            if (n_scratch) { scratch.alloc(n_scratch); }
+            ggml_cuda_gdn_mma_launch(ctx.device, args, stream, n_scratch ? scratch.get() : nullptr);
             return;
         }
     }

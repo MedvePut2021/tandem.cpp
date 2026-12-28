@@ -578,6 +578,11 @@ static tandem_plan make_plan(const tandem_args & a) {
     } else if (vsize + head_gib + kv + 2 < vram) {
         snprintf(buf, sizeof(buf), "%.0f GiB of weights for the GPU fit in %.0f GiB of VRAM: no expert cache needed", vsize, vram);
         p.note("(no -cmoe)", buf);
+        if (qwen4 && n_gpu == 1 && gpu_cc >= 700 && vsize + head_gib + kv + 3 < vram && !a.has({"-ub", "--ubatch-size", "-b", "--batch-size"}) &&
+            getenv("LLAMA_ARG_UBATCH") == nullptr && getenv("LLAMA_ARG_BATCH") == nullptr) {
+            // 5090, 16k prompt: 1.62 -> 1.17 s, 27k 2.80 -> 2.06 s, +820 MiB; 4096 is no faster (2026-12-26)
+            p.flag({"-ub", "2048"}, "prompts in batches of 2048 tokens: 28% faster than 512, for ~0.8 GiB of VRAM");
+        }
     } else {
         p.flag({"-cmoe", "--moe-cache-mib", "auto"}, "experts stay in RAM; leftover VRAM becomes the expert cache");
     }
@@ -657,6 +662,9 @@ static tandem_plan make_plan(const tandem_args & a) {
                 } else if (!own_mtp) {
                     p.flag({"-otd", "_exps=CPU"}, "the head's experts in RAM: the card has no room for them");
                 }
+            } else if (qwen4) {
+                // 5070 Ti, 16k prompt: the head's pass over it 119 -> 106 ms. Without room, or with nothing lent: its own ubatch
+                p.setenv_if_unset("LLAMA_MTP_UBATCH_LENT", "2048", "the head reads a long prompt in larger batches, in memory the cache lends");
             }
         }
         if (share8 && a.has({"--spec-draft-n-max"})) {

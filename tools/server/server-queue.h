@@ -45,6 +45,8 @@ private:
     // callback functions
     std::function<bool(server_task &&, bool)> callback_new_task;
     std::function<void(void)>                 callback_update_slots;
+    std::function<void(void)>                 callback_quiet;
+    int64_t                                   quiet_ms = -1;
     std::vector<std::function<void(bool)>>    callback_sleeping_state;
 
 public:
@@ -130,6 +132,12 @@ public:
     // Register the function to be called when all slots data is ready to be processed
     void on_update_slots(std::function<void(void)> callback) {
         callback_update_slots = std::move(callback);
+    }
+
+    // tandem: called once each time the queue has been empty for ms after some work (not under mutex_tasks)
+    void on_quiet(int64_t ms, std::function<void(void)> callback) {
+        quiet_ms       = ms;
+        callback_quiet = std::move(callback);
     }
 
     // Register callback for sleeping state change; multiple callbacks are allowed

@@ -2,6 +2,7 @@
 #include "mma.cuh"
 
 #include <climits>
+#include <cstdlib>
 #include <mutex>
 
 namespace ggml_cuda_gated_delta_net_mma {
@@ -407,6 +408,419 @@ static __global__ __launch_bounds__(256, BLOCKS) void gdn_single(ggml_cuda_gdn_m
 #endif // defined(AMPERE_MMA_AVAILABLE) || (defined(AMD_WMMA_AVAILABLE) && defined(RDNA3)) || defined(AMD_MFMA_AVAILABLE)
 }
 
+// ---- pipelined version (NVIDIA, sm_80+), GGML_CUDA_GDN_PIPE=0: off
+// The same recurrence and the same BF16 pairs as gdn_single, split in two kernels: gdn_pipe_prep computes what does not depend on the state
+// (per chunk and head: (I + A)^-1 diag(beta), P and the decays); gdn_pipe carries the state across the chunks. Per block, warps 0..V/8-1 own 8
+// value columns each and never wait for one another (the state goes from the MMA accumulators to MMA operands by movmatrix), and two warps stage
+// q, k and the prep results PIPE_ST chunks ahead. The structure (warp-owned state, staged producer, chunk control computed apart) follows Basalt's
+// gdn_prompt.cu (MIT) and the Apache-2.0 work it credits, Infernix and ninfer; the arithmetic is gdn_single's.
+struct alignas(16) gdn_pipe_ctl {
+    matrix<16, 16> solve, p;            // (I + A)^-1 diag(beta); P = tril(Q K^T decay)
+    float          prefix[16];          // exp(G_t)
+    float          suffix[16];          // exp(G_last - G_t)
+};
+
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+constexpr int PIPE_C = 16, PIPE_ST = 2;
+
+// x as BF16 plus the BF16 rounding's rest and x itself in FP16. The two small terms of a product, x * rest(y) and rest(x) * y, are accumulated in
+// FP16 (GeForce cards run FP32 accumulation at half rate); they are ~2^-9 of the product, so their FP16 rounding is below the pair's own.
+template <int R> struct matrix3 {
+    static_assert(D == 128, "swizzle");
+    nv_bfloat162 hi[R * D/2];
+    half2        lo[R * D/2], full[R * D/2];
+    __device__ __forceinline__ void store2(int r, int c, float2 x) {
+        const int          i = ggml_cuda_mma::swizzle<D/2, nv_bfloat162>(r * (D/2) + c/2, r);
+        const nv_bfloat162 h = __float22bfloat162_rn(x);
+        const float2       y = __bfloat1622float2(h);
+        hi[i] = h; lo[i] = __floats2half2_rn(x.x - y.x, x.y - y.y); full[i] = __floats2half2_rn(x.x, x.y);
+    }
+};
+
+struct alignas(16) gdn_pipe_stage {
+    matrix3<PIPE_C>   q, k;
+    gdn_pipe_ctl      ctl;
+};
+struct alignas(16) gdn_pipe_shared {
+    gdn_pipe_stage stage[PIPE_ST];
+    uint64_t       full[PIPE_ST], empty[PIPE_ST];
+};
+
+#ifdef AMPERE_MMA_AVAILABLE
+struct gdn_prep_shared {
+    matrix<PIPE_C, D> q, k;
+    gdn_pipe_ctl      ctl;
+    float             gram[PIPE_C*PIPE_C], qk[PIPE_C*PIPE_C], lower[PIPE_C*PIPE_C];
+    float             prefix[PIPE_C], beta[PIPE_C];
+};
+
+static __device__ __forceinline__ unsigned gdn_smem(const void * p) { return (unsigned) __cvta_generic_to_shared(p); }
+static __device__ __forceinline__ void gdn_mbar_init(uint64_t * b, unsigned n) {
+    asm volatile("mbarrier.init.shared::cta.b64 [%0], %1;" :: "r"(gdn_smem(b)), "r"(n) : "memory");
+}
+static __device__ __forceinline__ void gdn_mbar_arrive(uint64_t * b) {
+    asm volatile("mbarrier.arrive.shared::cta.b64 _, [%0];" :: "r"(gdn_smem(b)) : "memory");
+}
+static __device__ __forceinline__ void gdn_mbar_wait(uint64_t * b, unsigned parity) {
+#if __CUDA_ARCH__ >= 900
+    asm volatile("{\n.reg .pred done;\nwait_%=:\nmbarrier.try_wait.parity.shared::cta.b64 done, [%0], %1;\n@!done bra wait_%=;\n}"
+                 :: "r"(gdn_smem(b)), "r"(parity) : "memory");
+#else // RTX 30 / 40: no try_wait, test_wait returns at once instead of pausing
+    asm volatile("{\n.reg .pred done;\nwait_%=:\nmbarrier.test_wait.parity.shared::cta.b64 done, [%0], %1;\n@!done bra wait_%=;\n}"
+                 :: "r"(gdn_smem(b)), "r"(parity) : "memory");
+#endif
+}
+template <typename T> static __device__ __forceinline__ T gdn_trans(T x) {
+    static_assert(sizeof(T) == 4, "two 16-bit values");
+    unsigned r;
+    asm("movmatrix.sync.aligned.m8n8.trans.b16 %0, %1;" : "=r"(r) : "r"(*reinterpret_cast<unsigned *>(&x)));
+    return *reinterpret_cast<T *>(&r);
+}
+using acc16   = tile<16, 4, half2>;
+using a16     = tile<16, 8, half2>;
+using b16     = tile<8, 8, half2>;
+// an accumulator (16 rows x 8 columns) as the B operand of a product over its rows, high and residual BF16
+static __device__ __forceinline__ void gdn_acc_to_b(const acc & x, b_tile & hi, b_tile & lo) {
+#pragma unroll
+    for (int i = 0; i < 2; ++i) {
+        const float        a = x.x[2*i], b = x.x[2*i + 1];
+        const nv_bfloat162 h = __float22bfloat162_rn(make_float2(a, b));
+        const float2       r = __bfloat1622float2(h);
+        hi.x[i] = gdn_trans(h);
+        lo.x[i] = gdn_trans(__float22bfloat162_rn(make_float2(a - r.x, b - r.y)));
+    }
+}
+// the same with FP16 small parts (matrix3)
+static __device__ __forceinline__ void gdn_acc_to_b3(const acc & x, b_tile & hi, b16 & lo, b16 & full) {
+#pragma unroll
+    for (int i = 0; i < 2; ++i) {
+        const float        a = x.x[2*i], b = x.x[2*i + 1];
+        const nv_bfloat162 h = __float22bfloat162_rn(make_float2(a, b));
+        const float2       r = __bfloat1622float2(h);
+        hi.x[i]   = gdn_trans(h);
+        lo.x[i]   = gdn_trans(__floats2half2_rn(a - r.x, b - r.y));
+        full.x[i] = gdn_trans(__floats2half2_rn(fmaxf(-65504.f, fminf(65504.f, a)), fmaxf(-65504.f, fminf(65504.f, b))));
+    }
+}
+template <bool TRANS, typename T> static __device__ __forceinline__ tile<16, 8, T> gdn_load_a(const T * data, int row, int col) {
+    tile<16, 8, T> t;
+    if constexpr (TRANS) {
+        load_ldmatrix_trans_swizzled<D/2>(t, data, col*(D/2) + row/2);
+    } else {
+        load_ldmatrix_swizzled<D/2>(t, data, row*(D/2) + col/2);
+    }
+    return t;
+}
+static __device__ __forceinline__ void gdn_add(acc & x, const acc16 & y) {
+#pragma unroll
+    for (int i = 0; i < 2; ++i) {
+        const float2 v = __half22float2(y.x[i]);
+        x.x[2*i] += v.x; x.x[2*i + 1] += v.y;
+    }
+}
+static __device__ __forceinline__ void gdn_read4(const float * p, float4 & x) {
+    if (((uintptr_t) p & 15) == 0) {
+        x = *reinterpret_cast<const float4 *>(p);
+    } else {
+        x = make_float4(p[0], p[1], p[2], p[3]);
+    }
+}
+#endif // AMPERE_MMA_AVAILABLE
+
+// block: (chunk, value head, seq); 4 warps
+static __global__ void __launch_bounds__(128) gdn_pipe_prep(const ggml_cuda_gdn_mma_args a, gdn_pipe_ctl * out) {
+#ifdef AMPERE_MMA_AVAILABLE
+    constexpr int C = PIPE_C;
+    __shared__ gdn_prep_shared s;
+    const int     lane = threadIdx.x, warp = threadIdx.y, tid = warp*32 + lane;
+    const int     chunk = blockIdx.x, h = blockIdx.y, seq = blockIdx.z;
+    const int64_t t0    = (int64_t) chunk * C;
+    const int     valid = min((int64_t) C, a.n_tokens - t0);
+    const int64_t qoff  = (seq / a.rq3) * a.sq3 + (h % a.H_k) * a.sq1;
+    const int64_t goff  = seq * a.sb3 + h * a.sb1;
+    float4 q[C/4], k[C/4];
+#pragma unroll
+    for (int j = 0; j < C/4; ++j) {
+        const int t = warp + 4*j;
+        q[j] = k[j] = make_float4(0, 0, 0, 0);
+        if (t < valid) {
+            gdn_read4(a.q + qoff + (t0 + t)*a.sq2 + 4*lane, q[j]);
+            gdn_read4(a.k + qoff + (t0 + t)*a.sq2 + 4*lane, k[j]);
+        }
+    }
+#pragma unroll
+    for (int j = 0; j < C/4; ++j) {
+        const int t = warp + 4*j, d = 4*lane;
+        s.q.store2(t, d,     make_float2(q[j].x * a.scale, q[j].y * a.scale));
+        s.q.store2(t, d + 2, make_float2(q[j].z * a.scale, q[j].w * a.scale));
+        s.k.store2(t, d,     make_float2(k[j].x, k[j].y));
+        s.k.store2(t, d + 2, make_float2(k[j].z, k[j].w));
+    }
+    if (warp == 0) {
+        float       g    = lane < valid ? a.g[goff + (t0 + lane) * a.sb2] : 0.f;
+        const float beta = lane < valid ? a.beta[goff + (t0 + lane) * a.sb2] : 0.f;
+#pragma unroll
+        for (int o = 1; o < 32; o *= 2) {
+            const float prev = __shfl_up_sync(0xffffffffu, g, o);
+            if (lane >= o) { g += prev; }
+        }
+        const float last = __shfl_sync(0xffffffffu, g, 31);
+        if (lane < C) {
+            s.prefix[lane]     = g;
+            s.beta[lane]       = beta;
+            s.ctl.prefix[lane] = expf(g);
+            s.ctl.suffix[lane] = expf(last - g);
+        }
+    }
+    __syncthreads();
+    {
+        const int c = (warp % 2) * 8;
+        acc x;
+        if (warp < 2) { product<D>(x, s.k, s.k, 0, c); } else { product<D>(x, s.q, s.k, 0, c); }
+        float * dst = warp < 2 ? s.gram : s.qk;
+#pragma unroll
+        for (int i = 0; i < acc::ne; ++i) { dst[acc::get_i(i)*C + c + acc::get_j(i)] = x.x[i]; }
+    }
+    __syncthreads();
+#pragma unroll
+    for (int e = tid; e < C*C; e += 128) {
+        const int   r = e / C, c = e % C;
+        const bool  on = r < valid && c <= r;
+        const float decay = on ? expf(s.prefix[r] - s.prefix[c]) : 0.f;
+        s.lower[e] = c < r ? s.gram[e] * decay * s.beta[r] : 0.f;
+        s.qk[e]    = on ? s.qk[e] * decay : 0.f;
+    }
+    __syncthreads();
+#pragma unroll
+    for (int e = tid; e < C*C/2; e += 128) {
+        const int r = e / (C/2), c = 2*(e % (C/2));
+        s.ctl.p.store2(r, c, make_float2(s.qk[r*C + c], s.qk[r*C + c + 1]));
+    }
+    // rows of (I + A)^-1 by substitution, one row per warp at a time
+    for (int row = warp; row < C; row += 4) {
+        float x = lane == row ? 1.f : (lane < row ? -s.lower[row*C + lane] : 0.f);
+        for (int pivot = row - 1; pivot > 0; --pivot) {
+            const float xp = __shfl_sync(0xffffffffu, x, pivot);
+            if (lane < pivot) { x -= xp * s.lower[pivot*C + lane]; }
+        }
+        if (lane < C) { s.gram[row*C + lane] = x * s.beta[lane]; }
+    }
+    __syncthreads();
+#pragma unroll
+    for (int e = tid; e < C*C/2; e += 128) {
+        const int r = e / (C/2), c = 2*(e % (C/2));
+        s.ctl.solve.store2(r, c, make_float2(s.gram[r*C + c], s.gram[r*C + c + 1]));
+    }
+    __syncthreads();
+    const int64_t chunks = (a.n_tokens + C - 1) / C;
+    uint4       * d = reinterpret_cast<uint4 *>(out + ((int64_t) seq * a.H + h) * chunks + chunk);
+    const uint4 * c = reinterpret_cast<const uint4 *>(&s.ctl);
+#pragma unroll
+    for (int i = tid; i < (int) (sizeof(gdn_pipe_ctl)/16); i += 128) { d[i] = c[i]; }
+#else
+    GGML_UNUSED_VARS(a, out);
+    NO_DEVICE_CODE;
+#endif // AMPERE_MMA_AVAILABLE
+}
+
+template <int V>
+static __global__ void __launch_bounds__((V/8 + 2)*32, 1) gdn_pipe(const ggml_cuda_gdn_mma_args a, const gdn_pipe_ctl * ctl) {
+#ifdef AMPERE_MMA_AVAILABLE
+    constexpr int C = PIPE_C, WC = V/8, KT = D/16;
+    extern __shared__ __align__(128) unsigned char bytes[];
+    auto & s = *reinterpret_cast<gdn_pipe_shared *>(bytes);
+    const int     lane = threadIdx.x, warp = threadIdx.y;
+    const int     slice = blockIdx.x % (D/V), h = (blockIdx.x / (D/V)) % a.H, seq = blockIdx.x / ((D/V) * a.H);
+    const int     v0 = slice*V;
+    const int     chunks = (a.n_tokens + C - 1) / C;
+    if (warp == 0 && lane == 0) {
+#pragma unroll
+        for (int i = 0; i < PIPE_ST; ++i) {
+            gdn_mbar_init(&s.full[i], 2);
+            gdn_mbar_init(&s.empty[i], WC);
+        }
+    }
+    __syncthreads();
+
+    if (warp >= WC) {
+        // staging: warp WC q, warp WC + 1 k and the control packet
+        const int     w    = warp - WC;
+        const int64_t qoff = (seq / a.rq3) * a.sq3 + (h % a.H_k) * a.sq1;
+        const float * src  = (w == 0 ? a.q : a.k) + qoff;
+        const float   sc   = w == 0 ? a.scale : 1.f;
+        ctl += ((int64_t) seq * a.H + h) * chunks;
+        for (int chunk = 0; chunk < chunks; ++chunk) {
+            const int slot = chunk % PIPE_ST;
+            float4 x[C];
+#pragma unroll
+            for (int t = 0; t < C; ++t) {
+                const int64_t tt = (int64_t) chunk*C + t;
+                x[t] = make_float4(0, 0, 0, 0);
+                if (tt < a.n_tokens) { gdn_read4(src + tt*a.sq2 + 4*lane, x[t]); }
+            }
+            constexpr int NCT = sizeof(gdn_pipe_ctl)/16;
+            uint4 ct[(NCT + 31)/32];
+            if (w == 1) {
+#pragma unroll
+                for (int i = 0; i < (NCT + 31)/32; ++i) {
+                    if (lane + 32*i < NCT) { ct[i] = reinterpret_cast<const uint4 *>(ctl + chunk)[lane + 32*i]; }
+                }
+            }
+            if (chunk >= PIPE_ST) { gdn_mbar_wait(&s.empty[slot], (chunk/PIPE_ST - 1) & 1); }
+            auto & st  = s.stage[slot];
+            auto & dst = w == 0 ? st.q : st.k;
+#pragma unroll
+            for (int t = 0; t < C; ++t) {
+                dst.store2(t, 4*lane,     make_float2(x[t].x * sc, x[t].y * sc));
+                dst.store2(t, 4*lane + 2, make_float2(x[t].z * sc, x[t].w * sc));
+            }
+            if (w == 1) {
+#pragma unroll
+                for (int i = 0; i < (NCT + 31)/32; ++i) {
+                    if (lane + 32*i < NCT) { reinterpret_cast<uint4 *>(&st.ctl)[lane + 32*i] = ct[i]; }
+                }
+            }
+            __syncwarp();
+            if (lane == 0) { gdn_mbar_arrive(&s.full[slot]); }
+        }
+        return;
+    }
+
+    const int     g = lane/4, col = warp*8 + (lane % 4)*2;    // rows g and g + 8 of the accumulator, columns col, col + 1
+    const int64_t soff = ((int64_t) seq*a.H + h)*D*D + (int64_t) (v0 + col)*D;
+    const float * vsrc = a.v + seq*a.sv3 + h*a.sv1 + v0 + col;
+    float       * out  = a.dst + ((int64_t) seq*a.n_tokens*a.H + h)*D + v0 + col;
+    acc S[KT];
+#pragma unroll
+    for (int m = 0; m < KT; ++m) {
+        const float * p = a.state + soff + m*16 + g;
+        S[m].x[0] = p[0]; S[m].x[1] = p[D]; S[m].x[2] = p[8]; S[m].x[3] = p[D + 8];
+    }
+    auto read_v = [&](int chunk) {
+        const int64_t t = (int64_t) chunk*C + g;
+        float4 r = make_float4(0, 0, 0, 0);
+        if (t     < a.n_tokens) { const float * p = vsrc + t*a.sv2;       r.x = p[0]; r.y = p[1]; }
+        if (t + 8 < a.n_tokens) { const float * p = vsrc + (t + 8)*a.sv2; r.z = p[0]; r.w = p[1]; }
+        return r;
+    };
+    float4 vnext = read_v(0);
+    for (int chunk = 0; chunk < chunks; ++chunk) {
+        const int    slot = chunk % PIPE_ST;
+        const float4 v    = vnext;
+        vnext = read_v(chunk + 1);
+        gdn_mbar_wait(&s.full[slot], (chunk/PIPE_ST) & 1);
+        const auto & st = s.stage[slot];
+        // K S and Q S: one accumulator per kind of term, so six chains overlap
+        acc   ks, qs;
+        acc16 kc[2], qc[2];
+#pragma unroll
+        for (int m = 0; m < KT; ++m) {
+            b_tile bh;
+            b16    bl, bf;
+            gdn_acc_to_b3(S[m], bh, bl, bf);
+            mma(ks,    gdn_load_a<false>(st.k.hi,   0, m*16), bh);
+            mma(qs,    gdn_load_a<false>(st.q.hi,   0, m*16), bh);
+            mma(kc[0], gdn_load_a<false>(st.k.lo,   0, m*16), bf);
+            mma(qc[0], gdn_load_a<false>(st.q.lo,   0, m*16), bf);
+            mma(kc[1], gdn_load_a<false>(st.k.full, 0, m*16), bl);
+            mma(qc[1], gdn_load_a<false>(st.q.full, 0, m*16), bl);
+        }
+        gdn_add(ks, kc[0]); gdn_add(ks, kc[1]);
+        gdn_add(qs, qc[0]); gdn_add(qs, qc[1]);
+        const float e0 = st.ctl.prefix[g], e1 = st.ctl.prefix[g + 8];
+        acc r, d, o;
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const float e  = i < 2 ? e0 : e1;
+            const float vv = i == 0 ? v.x : i == 1 ? v.y : i == 2 ? v.z : v.w;
+            r.x[i] = vv - e * ks.x[i];
+            o.x[i] = e * qs.x[i];
+        }
+        b_tile bh, bl;
+        gdn_acc_to_b(r, bh, bl);
+        {
+            const auto mh = load<a_tile, false>(st.ctl.solve, 0, 0, false);
+            const auto ml = load<a_tile, false>(st.ctl.solve, 0, 0, true);
+            acc x, y;
+            mma(d, mh, bh);
+            mma(x, ml, bh);
+            mma(y, mh, bl);
+#pragma unroll
+            for (int i = 0; i < 4; ++i) { d.x[i] += x.x[i] + y.x[i]; }
+        }
+        // out += P delta, S = decay S + K^T (suffix delta)
+        const float f0 = st.ctl.suffix[g], f1 = st.ctl.suffix[g + 8], decay = st.ctl.prefix[C - 1];
+        acc p[3], e;
+        e.x[0] = d.x[0]*f0; e.x[1] = d.x[1]*f0; e.x[2] = d.x[2]*f1; e.x[3] = d.x[3]*f1;
+        {
+            gdn_acc_to_b(d, bh, bl);
+            const auto mh = load<a_tile, false>(st.ctl.p, 0, 0, false);
+            const auto ml = load<a_tile, false>(st.ctl.p, 0, 0, true);
+            mma(p[0], mh, bh);
+            mma(p[1], ml, bh);
+            mma(p[2], mh, bl);
+        }
+        b16 dl, df;
+        gdn_acc_to_b3(e, bh, dl, df);
+        acc16 c[KT];
+#pragma unroll
+        for (int m = 0; m < KT; ++m) {
+#pragma unroll
+            for (int i = 0; i < 4; ++i) { S[m].x[i] *= decay; }
+            mma(S[m], gdn_load_a<true>(st.k.hi, m*16, 0), bh);
+            mma(c[m], gdn_load_a<true>(st.k.lo, m*16, 0), df);
+        }
+#pragma unroll
+        for (int m = 0; m < KT; ++m) { mma(c[m], gdn_load_a<true>(st.k.full, m*16, 0), dl); }
+        __syncwarp();
+        if (lane == 0) { gdn_mbar_arrive(&s.empty[slot]); }
+#pragma unroll
+        for (int m = 0; m < KT; ++m) { gdn_add(S[m], c[m]); }
+        const int64_t t = (int64_t) chunk*C + g;
+#pragma unroll
+        for (int i = 0; i < 4; ++i) { o.x[i] += p[0].x[i] + (p[1].x[i] + p[2].x[i]); }
+        if (t < a.n_tokens) {
+            float * y = out + t*a.H*D;
+            y[0] = o.x[0]; y[1] = o.x[1];
+        }
+        if (t + 8 < a.n_tokens) {
+            float * y = out + (t + 8)*a.H*D;
+            y[0] = o.x[2]; y[1] = o.x[3];
+        }
+    }
+#pragma unroll
+    for (int m = 0; m < KT; ++m) {
+        float * p = a.state_out + soff + m*16 + g;
+        p[0] = S[m].x[0]; p[D] = S[m].x[1]; p[8] = S[m].x[2]; p[D + 8] = S[m].x[3];
+    }
+#else
+    GGML_UNUSED_VARS(a, ctl);
+    NO_DEVICE_CODE;
+#endif // AMPERE_MMA_AVAILABLE
+}
+
+template <int V> static bool gdn_pipe_launch(int device, const ggml_cuda_gdn_mma_args & a, const gdn_pipe_ctl * ctl, cudaStream_t stream) {
+    static std::once_flag once[GGML_CUDA_MAX_DEVICES];
+    static bool           ok[GGML_CUDA_MAX_DEVICES] = {};
+    std::call_once(once[device], [device] {
+        ggml_cuda_set_device(device);
+        ok[device] = sizeof(gdn_pipe_shared) <= ggml_cuda_info().devices[device].smpbo &&
+            cudaFuncSetAttribute((const void *) gdn_pipe<V>, cudaFuncAttributeMaxDynamicSharedMemorySize, sizeof(gdn_pipe_shared)) == cudaSuccess;
+        if (!ok[device]) { (void) cudaGetLastError(); }
+    });
+    if (!ok[device]) { return false; }
+    if (ctl) { gdn_pipe<V><<<a.H * a.n_seqs * (D/V), dim3(32, V/8 + 2), sizeof(gdn_pipe_shared), stream>>>(a, ctl); }
+    return true;
+}
+// the narrowest stripes that still leave every block its own SM (ctl == nullptr: only checks)
+static bool gdn_pipe_run(int device, const ggml_cuda_gdn_mma_args & a, const gdn_pipe_ctl * ctl, cudaStream_t stream) {
+    const int64_t heads = a.H * a.n_seqs, nsm = ggml_cuda_info().devices[device].nsm;
+    if (heads*4 <= nsm) { return gdn_pipe_launch<32>(device, a, ctl, stream); }
+    if (heads*2 <= nsm) { return gdn_pipe_launch<64>(device, a, ctl, stream); }
+    return gdn_pipe_launch<128>(device, a, ctl, stream);
+}
+#endif // !GGML_USE_HIP && !GGML_USE_MUSA
+
 template <int C, int V, int BLOCKS = 1>
 static bool init(int device) {
     static std::once_flag once[GGML_CUDA_MAX_DEVICES];
@@ -489,7 +903,29 @@ bool ggml_cuda_gdn_mma_supported(int device, const ggml_cuda_gdn_mma_args & a) {
     return a.state_out && select_gdn_mma_path(device, a) != gdn_path::ar;
 }
 
-bool ggml_cuda_gdn_mma_launch(int device, const ggml_cuda_gdn_mma_args & a, cudaStream_t stream) {
+size_t ggml_cuda_gdn_pipe_size(int device, const ggml_cuda_gdn_mma_args & a) {
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    static const bool on = [] { const char * e = getenv("GGML_CUDA_GDN_PIPE"); return !e || atoi(e) != 0; }();
+    if (on && ggml_cuda_gdn_mma_supported(device, a) && gdn_pipe_run(device, a, nullptr, nullptr)) {
+        return sizeof(gdn_pipe_ctl) * a.H * a.n_seqs * ((a.n_tokens + PIPE_C - 1)/PIPE_C);
+    }
+#else
+    GGML_UNUSED_VARS(device, a);
+#endif // !GGML_USE_HIP && !GGML_USE_MUSA
+    return 0;
+}
+
+bool ggml_cuda_gdn_mma_launch(int device, const ggml_cuda_gdn_mma_args & a, cudaStream_t stream, void * scratch) {
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    if (scratch) {   // sized by ggml_cuda_gdn_pipe_size() > 0
+        gdn_pipe_ctl * ctl = (gdn_pipe_ctl *) scratch;
+        gdn_pipe_prep<<<dim3((a.n_tokens + PIPE_C - 1)/PIPE_C, a.H, a.n_seqs), dim3(32, 4), 0, stream>>>(a, ctl);
+        gdn_pipe_run(device, a, ctl, stream);
+        CUDA_CHECK(cudaGetLastError());
+        return true;
+    }
+#endif // !GGML_USE_HIP && !GGML_USE_MUSA
+    GGML_UNUSED(scratch);
     if (!a.state_out) {
         return false;
     }

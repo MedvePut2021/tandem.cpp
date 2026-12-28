@@ -1208,6 +1208,21 @@ extern "C" {
     // Get all nextn embeddings, mirroring llama_get_embeddings()
     LLAMA_API float * llama_get_embeddings_nextn(struct llama_context * ctx);
 
+    // llama-moe: number of decodes so far whose rows went to alternating buffers, or -1: they do not alternate. The rows returned by
+    // llama_get_embeddings_nextn() stay valid until this has grown by 2
+    // (with unmasked rows, one writable row lies in front of the returned pointer, alternating or not)
+    LLAMA_API int64_t llama_get_embeddings_nextn_gen(struct llama_context * ctx);
+
+    // llama-moe: the same rows without waiting for the decode that writes them, or NULL: not available (then use the above). They are complete
+    // after llama_synchronize(ctx) or once the next llama_process() / llama_decode() of ctx has returned. reader: the context whose decodes read
+    // the rows; ctx waits for it before it overwrites them
+    LLAMA_API float * llama_get_embeddings_nextn_lazy(struct llama_context * ctx, struct llama_context * reader);
+
+    // tandem.cpp: reader (an MTP context of the same device) decodes each batch of ctx with more tokens than its ubatch as one run of consecutive
+    // rows given by reference (llama_batch_ext_set_embd_state_ref), starting at the row in front of llama_get_embeddings_nextn(), before the next
+    // decode of ctx. A long prompt may then leave its rows in VRAM: only the first 64 and the last one are valid in host memory
+    LLAMA_API void llama_set_embeddings_nextn_run_reader(struct llama_context * ctx, struct llama_context * reader);
+
     // Get the nextn embeddings for the ith token, mirroring llama_get_embeddings_ith()
     LLAMA_API float * llama_get_embeddings_nextn_ith(struct llama_context * ctx, int32_t i);
 

@@ -491,6 +491,10 @@ struct ggml_gallocr {
 
     struct leaf_alloc * leaf_allocs; // [n_leafs]
     int n_leafs;
+
+    // called before a buffer is freed to be replaced by a larger one
+    void (*free_callback)(void * data);
+    void * free_callback_data;
 };
 
 ggml_gallocr_t ggml_gallocr_new_n(ggml_backend_buffer_type_t * bufts, int n_bufs) {
@@ -820,6 +824,11 @@ static void ggml_gallocr_alloc_graph_impl(ggml_gallocr_t galloc, struct ggml_cgr
     }
 }
 
+void ggml_gallocr_set_free_callback(ggml_gallocr_t galloc, void (*callback)(void * data), void * data) {
+    galloc->free_callback      = callback;
+    galloc->free_callback_data = data;
+}
+
 static bool ggml_gallocr_reserve_n_impl(
         ggml_gallocr_t galloc, struct ggml_cgraph * graph, const int * node_buffer_ids, const int * leaf_buffer_ids, bool no_alloc) {
     size_t min_hash_size = graph->n_nodes + graph->n_leafs;
@@ -930,6 +939,9 @@ static bool ggml_gallocr_reserve_n_impl(
                 }
             }
 #endif
+            if (galloc->free_callback != NULL && galloc->buffers[i] != NULL) {
+                galloc->free_callback(galloc->free_callback_data);
+            }
             ggml_vbuffer_free(galloc->buffers[i]);
             if (no_alloc) {
                 galloc->buffers[i] = NULL;

@@ -1015,6 +1015,46 @@ static __device__ __forceinline__ void mul_mat_q_process_tile(
     }
 }
 
+// llama-moe: an expert's last tile (MUL_MAT_ID) is usually only partly filled, but costs as much as a full one: Qwen4 with 2048 tokens per batch has 64 per
+// expert on average, very unevenly spread. Such a tile is computed with the narrowest of a few widths that holds its columns: the same arithmetic per output
+// value. Only where all widths share the thread count, the row tile height and the K step (NVIDIA with tensor cores), and never for the fixup tile, whose
+// buffer is laid out for J
+template <ggml_type type, int J, int Jn, bool fallback, ggml_prec prec_src1>
+static constexpr __device__ bool mul_mat_q_can_narrow() {
+#if defined(TURING_MMA_AVAILABLE) && !defined(GGML_USE_HIP)
+    return Jn > 0 && Jn < J && Jn % 8 == 0 &&
+        ggml_cuda_mmq_get_config(type, Jn, fallback, prec_src1).type != GGML_TYPE_COUNT &&
+        ggml_cuda_mmq_get_nthreads(type, Jn, fallback, prec_src1) == ggml_cuda_mmq_get_nthreads(type, J, fallback, prec_src1) &&
+        ggml_cuda_mmq_get_I       (type, Jn, fallback, prec_src1) == ggml_cuda_mmq_get_I       (type, J, fallback, prec_src1) &&
+        ggml_cuda_mmq_get_K_vram  (type, Jn, fallback, prec_src1) == ggml_cuda_mmq_get_K_vram  (type, J, fallback, prec_src1);
+#else
+    return false;
+#endif
+}
+
+template <ggml_type type, int J, bool fallback, ggml_prec prec_src1, bool has_fusion>
+static __device__ __forceinline__ void mul_mat_q_process_tile_narrow(
+        const bool is_id, const char * __restrict__ x, const char * __restrict__ x_gate, const int offset_x, const int * __restrict__ y,
+        const int * __restrict__ ids_dst, float * __restrict__ dst, float * __restrict__ tmp_fixup,
+        const float * __restrict__ y_scale, const ggml_glu_op glu_op, const float glu_limit,
+        const float * __restrict__ x_scale, const float * __restrict__ gate_scale,
+        const int stride_row_x, const int ncols_y, const int stride_col_dst,
+        const int tile_x_i_max, const int tile_y_j_sup, const int kb0_start, const int kb0_stop) {
+#define LC_NARROW(Jn) \
+    if constexpr (J >= 64 && mul_mat_q_can_narrow<type, J, (Jn), fallback, prec_src1>()) { \
+        if (is_id && tile_y_j_sup <= (Jn)) { \
+            mul_mat_q_process_tile<type, (Jn), fallback, false, prec_src1, has_fusion>(x, x_gate, offset_x, y, ids_dst, dst, tmp_fixup, y_scale, \
+                glu_op, glu_limit, x_scale, gate_scale, stride_row_x, ncols_y, stride_col_dst, tile_x_i_max, tile_y_j_sup, kb0_start, kb0_stop); \
+            return; \
+        } \
+    }
+    LC_NARROW(J/4)
+    LC_NARROW(J/2)
+    LC_NARROW(3*J/4)
+#undef LC_NARROW
+    mul_mat_q_process_tile<type, J, fallback, false, prec_src1, has_fusion>(x, x_gate, offset_x, y, ids_dst, dst, tmp_fixup, y_scale,
+        glu_op, glu_limit, x_scale, gate_scale, stride_row_x, ncols_y, stride_col_dst, tile_x_i_max, tile_y_j_sup, kb0_start, kb0_stop);
+}
 
 // The mul_mat_q kernel implements "stream-k" work partitioning as described in https://arxiv.org/abs/2301.03598
 // force_tiling lets the host use the native tiled path for configs that normally use Stream-K.
@@ -1138,9 +1178,8 @@ static __global__ void mul_mat_q(
         const float * x_scale_tile    = x_scale    && ids_dst ? x_scale    + zt : x_scale;
         const float * gate_scale_tile = gate_scale && ids_dst ? gate_scale + zt : gate_scale;
 
-        constexpr bool fixup = false;
-        mul_mat_q_process_tile<type, J, fallback, fixup, prec_src1, has_fusion>
-            (x, x_gate, offset_x, y + offset_y, ids_dst_shared, dst + offset_dst, tmp_fixup, y_scale_tile,
+        mul_mat_q_process_tile_narrow<type, J, fallback, prec_src1, has_fusion>
+            (ids_dst != nullptr, x, x_gate, offset_x, y + offset_y, ids_dst_shared, dst + offset_dst, tmp_fixup, y_scale_tile,
              glu_op, glu_limit, x_scale_tile, gate_scale_tile, stride_row_x, ncols_y, stride_col_dst,
              tile_x_i_max, col_high - col_low, 0, blocks_per_ne00.z);
         return;
@@ -1224,9 +1263,9 @@ static __global__ void mul_mat_q(
 
         const float * x_scale_tile = x_scale && ids_dst ? x_scale + zt : x_scale;
 
-        constexpr bool fixup = false; // All but (potentially) the last iterations write their data to dst rather than the fixup buffer.
-        mul_mat_q_process_tile<type, J, fallback, fixup, prec_src1, false>
-            (x, x_gate, offset_x, y + offset_y, ids_dst_shared, dst + offset_dst, tmp_fixup, y_scale_tile,
+        // All but (potentially) the last iterations write their data to dst rather than the fixup buffer.
+        mul_mat_q_process_tile_narrow<type, J, fallback, prec_src1, false>
+            (ids_dst != nullptr, x, x_gate, offset_x, y + offset_y, ids_dst_shared, dst + offset_dst, tmp_fixup, y_scale_tile,
              glu_op, glu_limit, x_scale_tile, gate_scale, stride_row_x, ncols_y, stride_col_dst,
              tile_x_i_max, col_high - col_low, kb0_start, kb0_stop);
 
@@ -1730,6 +1769,7 @@ void ggml_cuda_mul_mat_q(
         ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * dst,
         const ggml_cuda_mm_fusion_args_host * fusion = nullptr);
 
+void ggml_cuda_mul_mat_q_prequant(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const void * src1_q8_1, int64_t ne11, float * dst, int64_t s1);
 bool ggml_cuda_should_use_mmq(enum ggml_type type, int cc, int64_t ne11, int64_t n_experts);
 
 // The src1 precision of MMQ: GGML_PREC_Q4 for MXFP4 and NVFP4 on Blackwell unless the precision is GGML_PREC_Q8, else GGML_PREC_Q8.

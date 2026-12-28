@@ -1,5 +1,6 @@
 #include "common.cuh"
 #include "mmq.cuh"
+#include "q8-dense.cuh"
 #include "quantize.cuh"
 #include "mmid.cuh"
 
@@ -181,6 +182,10 @@ void ggml_cuda_mul_mat_q(
     GGML_ASSERT(        dst->type  == GGML_TYPE_F32);
     GGML_ASSERT(!ids || ids->type  == GGML_TYPE_I32); // Optional, used for batched GGML_MUL_MAT_ID.
 
+    if (!ids && !fusion && ggml_cuda_mul_mat_q8_dense(ctx, src0, src1, dst)) {
+        return;
+    }
+
     // Fused gate/up/GLU: src0 is the up weight, dst the GLU output.
     // Fused scale (no gate): dst is the MUL_MAT whose attached weight scale is applied.
     const ggml_tensor * gate = fusion ? fusion->gate : nullptr;
@@ -336,11 +341,27 @@ void ggml_cuda_mul_mat_q(
     const int64_t ne_get_rows = ne12 * n_expert_used;
     GGML_ASSERT(ne1 == n_expert_used);
 
-    ggml_cuda_pool_alloc<int32_t> ids_src1(ctx.pool(), ne_get_rows);
-    ggml_cuda_pool_alloc<int32_t> ids_dst(ctx.pool(), ne_get_rows + J_best-1); // Needs to be padded for unconditional memory access.
-
     const int ntj = (ne_get_rows + J_best - 1) / J_best + ne02;
-    ggml_cuda_pool_alloc<ggml_cuda_mm_id_tile_spec> tile_spec(ctx.pool(), ntj);
+
+    // the sort is kept for the layer's next MUL_MAT_ID with the same ids (GGML_CUDA_MMID_SORT_CACHE=0: off): inverse map, sorted pairs, tiles
+    static const bool sort_cache = !getenv("GGML_CUDA_MMID_SORT_CACHE") || atoi(getenv("GGML_CUDA_MMID_SORT_CACHE")) != 0;
+    constexpr size_t SORT_MEM = (size_t) 4 << 20;
+    const size_t off_dst  = GGML_PAD(ne_get_rows*sizeof(int32_t), 256);
+    const size_t off_tile = off_dst + GGML_PAD((ne_get_rows + J_best-1)*sizeof(int32_t), 256);
+    auto & sc = ctx.mmid_sort;
+    bool keep = sort_cache && ne12 > 64 && off_tile + ntj*sizeof(ggml_cuda_mm_id_tile_spec) <= SORT_MEM;
+    if (keep && sc.mem == nullptr && cudaMalloc((void **) &sc.mem, SORT_MEM) != cudaSuccess) {
+        (void) cudaGetLastError();
+        sc.mem = nullptr;
+        keep = false;
+    }
+
+    ggml_cuda_pool_alloc<int32_t> ids_src1_a(ctx.pool());
+    ggml_cuda_pool_alloc<int32_t> ids_dst_a(ctx.pool());
+    ggml_cuda_pool_alloc<ggml_cuda_mm_id_tile_spec> tile_spec_a(ctx.pool());
+    int32_t * ids_src1 = keep ? (int32_t *) sc.mem : ids_src1_a.alloc(ne_get_rows);
+    int32_t * ids_dst  = keep ? (int32_t *) (sc.mem + off_dst) : ids_dst_a.alloc(ne_get_rows + J_best-1); // Needs to be padded for unconditional memory access.
+    ggml_cuda_mm_id_tile_spec * tile_spec = keep ? (ggml_cuda_mm_id_tile_spec *) (sc.mem + off_tile) : tile_spec_a.alloc(ntj);
 
     // gate/up activations are broadcast across experts (ne11 == 1): quantize each token once and
     // scatter to its slots. ids_src1 then holds the inverse map (token slot -> compact row).
@@ -351,17 +372,35 @@ void ggml_cuda_mul_mat_q(
         const int si1  = ids->nb[1] / ggml_element_size(ids);
         const int sis1 = nb12 / nb11;
 
+        const bool same = keep && sc.ids == ids && sc.data == ids->data && sc.epoch == ctx.q8_cache_epoch && sc.ne02 == ne02 && sc.n_pairs == ne_get_rows &&
+            sc.J == J_best && sc.stream == ctx.curr_stream_no;
+        // one src1 row per pair, without gaps: the forward map is the list of sorted pairs itself
+        const bool fwd_is_dst = !dedup_bcast && ne11 == n_expert_used && sis1 == n_expert_used;
+        if (same && (dedup_bcast ? sc.inverse : fwd_is_dst)) {
+            if (!dedup_bcast) {
+                ids_src1 = ids_dst;
+            }
+        } else {
+        if (keep) {
+            sc.ids = ids; sc.data = ids->data; sc.epoch = ctx.q8_cache_epoch; sc.ne02 = ne02; sc.n_pairs = ne_get_rows;
+            sc.J = J_best; sc.stream = ctx.curr_stream_no; sc.inverse = dedup_bcast;
+            // the entries of skipped pairs are read as src1 rows if a later op takes this list as its forward map
+            mmq_fill_i32<<<(ne_get_rows + 255)/256, 256, 0, stream>>>(ids_dst, 0, ne_get_rows);
+        }
+
         // ids of experts outside [0, ne02) (an expert range of a large batch, see llama_moe_cache::get_chunks) are skipped:
         // the helper leaves their entries of ids_src1 unwritten, so they point at a row the matrix multiplication does not read
         // (the last compact row, unused if any pair is skipped) or, for the forward map, at a valid column
-        mmq_fill_i32<<<(ne_get_rows + 255)/256, 256, 0, stream>>>(ids_src1.get(), dedup_bcast ? ne_get_rows - 1 : 0, ne_get_rows);
+        mmq_fill_i32<<<(ne_get_rows + 255)/256, 256, 0, stream>>>(ids_src1, dedup_bcast ? ne_get_rows - 1 : 0, ne_get_rows);
         // the tile list is indexed by column position over all pairs: with pairs skipped, the seams past the counted columns are
         // never written. Zeroed entries are empty tiles (col_low == col_high), which the kernels skip
-        if (ggml_get_op_params_i32(dst, GGML_MUL_MAT_ID_RANGED_PARAM) != 0) {
-            CUDA_CHECK(cudaMemsetAsync(tile_spec.get(), 0, ntj*sizeof(ggml_cuda_mm_id_tile_spec), stream));
+        // (dst of a fused gate/up is the GLU, which does not carry the mark)
+        if (keep || dst->op != GGML_OP_MUL_MAT_ID || ggml_get_op_params_i32(dst, GGML_MUL_MAT_ID_RANGED_PARAM) != 0) {
+            CUDA_CHECK(cudaMemsetAsync(tile_spec, 0, ntj*sizeof(ggml_cuda_mm_id_tile_spec), stream));
         }
-        ggml_cuda_launch_mm_ids_helper((const int32_t *) ids->data, ids_src1.get(), ids_dst.get(), tile_spec.get(),
+        ggml_cuda_launch_mm_ids_helper((const int32_t *) ids->data, ids_src1, ids_dst, tile_spec,
             ne02, ne12, n_expert_used, ne11, J_best, si1, sis1, /*write_inverse =*/ dedup_bcast, stream);
+        }
         CUDA_CHECK(cudaGetLastError());
     }
 
@@ -385,17 +424,17 @@ void ggml_cuda_mul_mat_q(
             static constexpr size_t align_float8 = 32;
             const bool use_aligned_float8 = ggml_cuda_is_aligned(src1, align_float8);
             if (dedup_bcast) {
-                quantize_scatter_mmq_fp4_cuda(src1->data, src1->type, ids_src1.get(), src1_q8_1.get(), src1_scale.ptr, src0->type, use_aligned_float8, ne10,
+                quantize_scatter_mmq_fp4_cuda(src1->data, src1->type, ids_src1, src1_q8_1.get(), src1_scale.ptr, src0->type, use_aligned_float8, ne10,
                                         /*stride_token=*/s12, ne10_padded, ne12, ne11_flat, n_expert_used, stream);
             } else {
-                quantize_mmq_fp4_cuda(src1->data, src1->type, ids_src1.get(), src1_q8_1.get(), src1_scale.ptr, src0->type, use_aligned_float8, ne10, s11, s12, s13,
+                quantize_mmq_fp4_cuda(src1->data, src1->type, ids_src1, src1_q8_1.get(), src1_scale.ptr, src0->type, use_aligned_float8, ne10, s11, s12, s13,
                                         ne10_padded, ne11_flat, ne12_flat, ne13_flat, stream);
             }
         } else if (dedup_bcast) {
-            quantize_scatter_mmq_q8_1_cuda(src1->data, src1->type, ids_src1.get(), src1_q8_1.get(), src0->type, ne10,
+            quantize_scatter_mmq_q8_1_cuda(src1->data, src1->type, ids_src1, src1_q8_1.get(), src0->type, ne10,
                                     /*stride_token=*/s12, ne10_padded, ne12, ne11_flat, n_expert_used, stream);
         } else {
-            quantize_mmq_q8_1_cuda(src1->data, src1->type, ids_src1.get(), src1_q8_1.get(), src0->type, ne10, s11, s12, s13,
+            quantize_mmq_q8_1_cuda(src1->data, src1->type, ids_src1, src1_q8_1.get(), src0->type, ne10, s11, s12, s13,
                                    ne10_padded, ne11_flat, ne12_flat, ne13_flat, stream);
         }
         CUDA_CHECK(cudaGetLastError());
@@ -408,7 +447,7 @@ void ggml_cuda_mul_mat_q(
 
     // Note that ne02 is used instead of ne12 because the number of y channels determines the z dimension of the CUDA grid.
     const mmq_args args = {
-        src0_d, src0->type, (const int *) src1_q8_1.get(), ids_dst.get(), tile_spec.get(), dst_d,
+        src0_d, src0->type, (const int *) src1_q8_1.get(), ids_dst, tile_spec, dst_d,
         src1_scale.ptr,
         ne00, ne01, ne_get_rows, s01, ne_get_rows, s1,
         ne02,    1, s02, s12, s2,
@@ -416,6 +455,28 @@ void ggml_cuda_mul_mat_q(
         ntj, J_best, fusion_device};
 
     ggml_cuda_mul_mat_q_switch_type(ctx, args, stream, prec_src1);
+}
+
+// a dense 2D matmul whose src1 (ne11 columns) is already quantized: block_q8_1_mmq[ne10_padded/128][ne11] with room for a tile past the end
+void ggml_cuda_mul_mat_q_prequant(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const void * src1_q8_1, const int64_t ne11, float * dst, const int64_t s1) {
+    const int    id    = ggml_cuda_get_device();
+    const int    cc    = ggml_cuda_info().devices[id].cc;
+    const size_t smpbo = ggml_cuda_info().devices[id].smpbo;
+    const int64_t ne00 = src0->ne[0], ne01 = src0->ne[1], ne10_padded = GGML_PAD(ne00, MATRIX_ROW_PADDING);
+    const bool fallback = ggml_cuda_mmq_needs_fallback(ne01);
+    const ggml_prec prec_src1 = ggml_cuda_mmq_get_prec_src1(src0->type, GGML_PREC_Q8, cc);
+    int nthreads_best = 0;
+    const int J_best = ggml_cuda_mmq_get_J_best(src0->type, ne11, fallback, cc, smpbo, prec_src1, &nthreads_best);
+    GGML_ASSERT(J_best > 0);
+    const int64_t s01 = src0->nb[1]/ggml_type_size(src0->type), s02 = src0->nb[2]/ggml_type_size(src0->type);
+    const int64_t s12 = ne11*ne10_padded*sizeof(block_q8_1)/(QK8_1*sizeof(int));
+    const mmq_args args = {
+        (const char *) src0->data, src0->type, (const int *) src1_q8_1, nullptr, nullptr, dst, nullptr,
+        ne00, ne01, ne11, s01, ne11, s1,
+        1, 1, s02, s12, s1*ne11,
+        1, 1, s02, s12, s1*ne11,
+        (ne11 + J_best - 1)/J_best, J_best, {}};
+    ggml_cuda_mul_mat_q_switch_type(ctx, args, ctx.stream(), prec_src1);
 }
 
 bool ggml_cuda_should_use_mmq(enum ggml_type type, int cc, int64_t ne11, int64_t n_experts) {

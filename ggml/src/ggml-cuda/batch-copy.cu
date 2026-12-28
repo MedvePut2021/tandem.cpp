@@ -3,6 +3,10 @@
 #include "ggml-cpp.h"
 
 #include <climits>
+#include <cstdlib>
+#include <cstring>
+#include <mutex>
+#include <thread>
 
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
 struct ggml_cuda_batch_copy_descriptor {
@@ -82,6 +86,68 @@ struct ggml_cuda_batch_copy_mapping {
 };
 #endif
 
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+// Reads of 16-128 MiB in few pieces (the recurrent state of a context checkpoint: 60 MB for Qwen4) through one pinned buffer that is kept, copied out
+// by 4 threads while the GPU still fills it: pinning the destination took 9.5 of 12 ms. Only a gain when the destination's pages are in memory
+// already (common_prompt_checkpoint_prepare). GGML_CUDA_READ_STAGE=0: off
+static bool ggml_cuda_read_staged(int device, const ggml_tensor * const * tensors, const void * const * data, const size_t * offsets,
+        const size_t * sizes, size_t n_tensors, size_t bytes) {
+    static const bool on = [] { const char * e = getenv("GGML_CUDA_READ_STAGE"); return !e || atoi(e) != 0; }();
+    if (!on || bytes < ((size_t) 16 << 20) || bytes > ((size_t) 128 << 20)) {
+        return false;
+    }
+    static std::mutex mu;
+    static char *     stage   = nullptr;
+    static size_t     n_stage = 0;
+    std::lock_guard<std::mutex> lock(mu);
+    if (n_stage < bytes) {
+        if (stage) { CUDA_CHECK(cudaFreeHost(stage)); }
+        n_stage = 0; stage = nullptr;
+        if (cudaMallocHost((void **) &stage, bytes) != cudaSuccess) {
+            (void) cudaGetLastError();
+            stage = nullptr;
+            return false;
+        }
+        n_stage = bytes;
+    }
+    constexpr int NT = 4;
+    // pieces of at most 4 MiB, an event after every ~8 MiB
+    struct piece { char * dst; const char * src; size_t n; size_t ev; };
+    std::vector<piece>       pieces;
+    std::vector<cudaEvent_t> events;
+    size_t off = 0, mark = 0;
+    auto record = [&]() {
+        cudaEvent_t e;
+        CUDA_CHECK(cudaEventCreateWithFlags(&e, cudaEventDisableTiming));
+        CUDA_CHECK(cudaEventRecord(e, cudaStreamPerThread));
+        events.push_back(e);
+        mark = off;
+    };
+    for (size_t i = 0; i < n_tensors; ++i) {
+        for (size_t o = 0; o < sizes[i]; ) {
+            const size_t n = std::min(sizes[i] - o, (size_t) 4 << 20);
+            CUDA_CHECK(cudaMemcpyAsync(stage + off, (const char *) tensors[i]->data + offsets[i] + o, n, cudaMemcpyDeviceToHost, cudaStreamPerThread));
+            pieces.push_back({(char *) const_cast<void *>(data[i]) + o, stage + off, n, events.size()});
+            off += n; o += n;
+            if (off - mark >= ((size_t) 8 << 20)) { record(); }
+        }
+    }
+    if (off > mark) { record(); }
+    auto work = [&](size_t t) {
+        for (size_t i = t; i < pieces.size(); i += NT) {
+            CUDA_CHECK(cudaEventSynchronize(events[pieces[i].ev]));
+            memcpy(pieces[i].dst, pieces[i].src, pieces[i].n);
+        }
+    };
+    std::vector<std::thread> th;
+    for (int t = 1; t < NT; ++t) { th.emplace_back([&, t] { ggml_cuda_set_device(device); work(t); }); }
+    work(0);
+    for (auto & t : th) { t.join(); }
+    for (auto e : events) { CUDA_CHECK(cudaEventDestroy(e)); }
+    return true;
+}
+#endif
+
 static bool ggml_cuda_copy_tensor_n(int device, cudaMemcpyKind direction,
         const ggml_tensor * const * tensors, const void * const * data, const size_t * offsets,
         const size_t * sizes, size_t n_tensors) {
@@ -143,6 +209,9 @@ static bool ggml_cuda_copy_tensor_n(int device, cudaMemcpyKind direction,
     // Limit gaps in the CPU span without underflow when sources overlap.
     if (end - begin > payload_bytes && end - begin - payload_bytes > payload_bytes) {
         return false;
+    }
+    if (to_host && n_reads_small < min_batch_reads && ggml_cuda_read_staged(device, tensors, data, offsets, sizes, n_tensors, payload_bytes)) {
+        return true;
     }
     // Register and map the CPU span for direct kernel access.
     ggml_cuda_batch_copy_mapping mapping((void *) begin, end - begin);

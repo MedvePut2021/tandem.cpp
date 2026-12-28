@@ -322,10 +322,20 @@ void server_queue::start_loop(int64_t idle_sleep_ms) {
         }
 
         QUE_DBG("%s", "waiting for new tasks\n");
+        bool quiet_done = quiet_ms < 0 || !callback_quiet;
         while (true) {
             std::unique_lock<std::mutex> lock(mutex_tasks);
             if (!running || !queue_tasks.empty()) {
                 break; // go back to process new tasks or terminate
+            }
+            if (!quiet_done) {
+                quiet_done = true;
+                if (condition_tasks.wait_for(lock, std::chrono::milliseconds(quiet_ms), [&]{ return !queue_tasks.empty() || !running; })) {
+                    break;
+                }
+                lock.unlock();
+                callback_quiet();
+                continue;
             }
 
             // no tasks, check for sleeping state

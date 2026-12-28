@@ -2643,6 +2643,17 @@ void common_prompt_checkpoint_recycle(common_prompt_checkpoint & cur) {
     }
 }
 
+void common_prompt_checkpoint_prepare(size_t n, int count) {
+    std::lock_guard<std::mutex> lock(g_ckpt_pool_mu);
+    for (const auto & v : g_ckpt_pool) { count -= v.size() == n; }
+    for (; count > 0 && g_ckpt_pool.size() < 8; --count) {
+        common_state_data v;
+        v.resize(n);
+        std::memset(v.data(), 0, n);
+        g_ckpt_pool.push_back(std::move(v));
+    }
+}
+
 // a pooled buffer of exactly n bytes (its pages are already in memory), else dst is left as it is
 static void common_ckpt_take(common_state_data & dst, size_t n) {
     if (dst.size() == n) {

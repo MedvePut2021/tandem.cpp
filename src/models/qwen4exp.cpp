@@ -1511,7 +1511,7 @@ void llama_ple_prefetch(const struct llama_model * model, const llama_token * wi
     if (!model || !ple_pf_enabled() || n_new <= 0 || n_window < n_new) return;
     const auto & hparams = model->hparams;
     const ggml_tensor * ple = model->per_layer_tok_embd;
-    if (hparams.ple_n_heads == 0 || !ple || !model->can_prefetch.count(ple)) return;
+    if (hparams.ple_n_heads == 0 || !ple || !model->can_prefetch.count(ple) || model->ple_host_mapped) return; // registered: pinned in RAM
     const int64_t n_gram = hparams.ple_ngram_size, n_heads = hparams.ple_n_heads, eos = hparams.ple_eos_token_id;
     std::vector<int32_t> idx(n_heads * n_new);
     std::vector<int64_t> ctx(n_gram);
@@ -1785,7 +1785,7 @@ void llm_graph_input_qwen4exp_ple::set_input(const llama_ubatch * ubatch) {
     } else {
         ggml_tensor * ple = model.per_layer_tok_embd;
 
-        const bool prefetch = model.can_prefetch.count(ple);
+        const bool prefetch = model.can_prefetch.count(ple) && !model.ple_host_mapped; // registered: pinned in RAM (6 ms of madvise per 2048 tokens)
         if (prefetch) {
             if (ple_pf_enabled()) {
                 // rows the draft-time prefetch already read need no hint

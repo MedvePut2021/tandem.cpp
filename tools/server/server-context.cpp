@@ -1947,6 +1947,25 @@ private:
         queue_tasks.on_sleeping_state([this](bool sleeping) {
             handle_sleeping_state(sleeping);
         });
+        // tandem: the finished conversation goes to the prompt cache while the server is idle, not at the start of the next prompt (Qwen4, 16k
+        // tokens: 0.5 GB, 85-170 ms of its first token). LLAMA_SRV_QUIET_SAVE_MS: how long the queue is empty first, -1: off
+        {
+            const char * e = getenv("LLAMA_SRV_QUIET_SAVE_MS");
+            queue_tasks.on_quiet(e ? atoi(e) : 200, [this]() {
+                if (!prompt_cache) {
+                    return;
+                }
+                for (auto & slot : slots) {
+                    if (!slot.is_processing() && slot.prompt_save(*prompt_cache)) {
+                        prompt_cache->update();
+                    }
+                    if (!slot.is_processing() && !slot.prompt.checkpoints.empty()) {
+                        // a long prompt makes two
+                        common_prompt_checkpoint_prepare(slot.prompt.checkpoints.back()->data_tgt.size(), 2);
+                    }
+                }
+            });
+        }
 
         metrics.init();
 

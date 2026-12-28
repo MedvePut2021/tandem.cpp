@@ -34,7 +34,8 @@ static bool ggml_cuda_should_fuse_mul_mat(const ggml_tensor * ffn_up,
                                           const ggml_tensor * ffn_gate,
                                           const ggml_tensor * glu,
                                           const ggml_tensor * ffn_up_bias = nullptr,
-                                          const ggml_tensor * ffn_gate_bias = nullptr) {
+                                          const ggml_tensor * ffn_gate_bias = nullptr,
+                                          const bool allow_ranged = false) {
     const bool has_bias = ffn_up_bias != nullptr || ffn_gate_bias != nullptr;
 
     if (has_bias && (!ffn_up_bias || !ffn_gate_bias)) {
@@ -50,9 +51,15 @@ static bool ggml_cuda_should_fuse_mul_mat(const ggml_tensor * ffn_up,
         return false;
     }
 
-    // an expert range writes only part of its result
+    // an expert range writes only part of its result. MMQ (allow_ranged) can take the only range of a node (a streamed layer: no range before
+    // it, a result of its own): the pairs it skips are garbage after the GLU as before it, and the down projection skips the same pairs
     if (is_mul_mat_id && (ggml_get_op_params_i32(ffn_up, GGML_MUL_MAT_ID_RANGED_PARAM) || ggml_get_op_params_i32(ffn_gate, GGML_MUL_MAT_ID_RANGED_PARAM))) {
-        return false;
+        // GGML_CUDA_FUSE_RANGED=0: off
+        static const bool on = !getenv("GGML_CUDA_FUSE_RANGED") || atoi(getenv("GGML_CUDA_FUSE_RANGED")) != 0;
+        if (!on || !allow_ranged || has_bias || ffn_up->src[GGML_MUL_MAT_ID_RANGED_PREV_SRC] || ffn_gate->src[GGML_MUL_MAT_ID_RANGED_PREV_SRC] ||
+                ffn_up->view_src || ffn_gate->view_src || !ggml_is_quantized(ffn_up->src[0]->type)) {
+            return false;
+        }
     }
 
     if (ggml_get_src_scale(ffn_up, 0) || ggml_get_src_scale(ffn_gate, 0)) {
@@ -255,7 +262,7 @@ static bool ggml_cuda_mul_mat_q_fusion_matches(const ggml_tensor * up, const ggm
         return false;
     }
 
-    if (!ggml_cuda_should_fuse_mul_mat(up, gate, glu)) {
+    if (!ggml_cuda_should_fuse_mul_mat(up, gate, glu, nullptr, nullptr, /*allow_ranged =*/ true)) {
         return false;
     }
 
@@ -1069,7 +1076,7 @@ static bool ggml_cuda_can_fuse(const struct ggml_cgraph *                cgraph,
         const ggml_tensor * ffn_up   = cgraph->nodes[node_idx + 1];
         const ggml_tensor * glu      = cgraph->nodes[node_idx + 2];
 
-        if (ggml_cuda_should_fuse_mul_mat(ffn_up, ffn_gate, glu)) {
+        if (ggml_cuda_should_fuse_mul_mat(ffn_up, ffn_gate, glu, nullptr, nullptr, /*allow_ranged =*/ true)) {
             int out_nodes[] = { node_idx + 2 };
             return ggml_cuda_check_fusion_memory_ranges(cgraph, node_idx, (int)ops.size(), out_nodes, 1);
         }
@@ -2389,8 +2396,10 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
             const ggml_tensor * src0 = up->src[0];
             const ggml_tensor * src1 = up->src[1];
             const ggml_tensor * ids  = op == GGML_OP_MUL_MAT_ID ? up->src[2] : nullptr;
+            // only MMQ skips the pairs of other ranges
+            const bool ranged = ids && (ggml_get_op_params_i32(up, GGML_MUL_MAT_ID_RANGED_PARAM) || ggml_get_op_params_i32(gate, GGML_MUL_MAT_ID_RANGED_PARAM));
 
-            if (ggml_cuda_should_fuse_mul_mat_vec_f(up, gate)) {
+            if (!ranged && ggml_cuda_should_fuse_mul_mat_vec_f(up, gate)) {
                 ggml_cuda_mm_fusion_args_host fusion_data{};
                 fusion_data.gate       = gate->src[0];
                 fusion_data.x_scale    = ggml_get_src_scale(up, 0);
@@ -2404,7 +2413,7 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
                 break;
             }
 
-            if (ggml_cuda_should_fuse_mul_mat_vec_q(up)) {
+            if (!ranged && ggml_cuda_should_fuse_mul_mat_vec_q(up)) {
                 ggml_cuda_mm_fusion_args_host fusion_data{};
                 fusion_data.gate       = gate->src[0];
                 fusion_data.x_scale    = ggml_get_src_scale(up, 0);

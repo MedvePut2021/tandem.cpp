@@ -61,6 +61,9 @@ GGML_API void ggml_gallocr_reserve_n_size(
     const int * node_buffer_ids,
     const int * leaf_buffer_ids,
     size_t * sizes);
+// tandem.cpp: called by a reserve right before it frees a buffer to replace it by a larger one (NULL: none)
+GGML_API void ggml_gallocr_set_free_callback(ggml_gallocr_t galloc, void (*callback)(void * data), void * data);
+
 GGML_API bool ggml_gallocr_reserve_n(
     ggml_gallocr_t galloc,
     struct ggml_cgraph * graph,

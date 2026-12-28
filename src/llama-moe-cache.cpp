@@ -3299,6 +3299,7 @@ struct llama_moe_cache::impl {
                 LLAMA_LOG_INFO("%s: hybrid mode: Windows power throttling off for this process%s\n", __func__, ok ? "" : " (FAILED)");
             }
 #endif
+            yc_init();
             if (use_kernel) {
                 for (int i = 1; i < n_threads; ++i) {
                     helpers.emplace_back([this, i] { helper_loop(i); });
@@ -4789,6 +4790,7 @@ struct llama_moe_cache::impl {
             bool pr = false;
             bool ea_do = false;
             bool fq_do = false;
+            yc_step();
             for (;;) {
                 compute_cpu(layers[il]);
                 if (layers[il].pf_job) {
@@ -4882,6 +4884,64 @@ struct llama_moe_cache::impl {
         }
     }
 
+    // unpinned CPU threads keep off the main thread's core. With as many of them as cores two threads share one, and the scheduler leaves it
+    // that way: a CPU thread beside the main thread (which feeds the GPU) cost Qwen4 3% of decode and 25 ms of a 100-token prompt (i5-12400F,
+    // 5070 Ti), two CPU threads side by side cost nothing. LLAMA_MOE_CPU_YIELD_CORE=0: off
+    std::vector<int>  yc_core;             // CPU -> core, empty: off
+    std::atomic<int>  yc_main{-1};         // the main thread's core, noted once per ubatch
+    std::atomic<size_t> n_yc_moves{0};
+    void yc_init() {
+#ifdef __linux__
+        cpu_set_t set;
+        CPU_ZERO(&set);
+        if (!pin_cpus.empty() || (getenv("LLAMA_MOE_CPU_YIELD_CORE") && atoi(getenv("LLAMA_MOE_CPU_YIELD_CORE")) == 0) ||
+                sched_getaffinity(0, sizeof(set), &set) != 0) {
+            return;
+        }
+        std::vector<int> core(CPU_SETSIZE, -1);
+        std::set<int> cores;
+        for (int c = 0; c < CPU_SETSIZE; ++c) {
+            if (!CPU_ISSET(c, &set)) continue;
+            std::ifstream f("/sys/devices/system/cpu/cpu" + std::to_string(c) + "/topology/thread_siblings_list");
+            std::string l;
+            if (!std::getline(f, l) || l.empty()) return;
+            core[c] = atoi(l.c_str());
+            cores.insert(core[c]);
+        }
+        if (cores.size() >= 3) {
+            yc_core = std::move(core);
+        }
+#endif
+    }
+    void yc_note_main() {
+#ifdef __linux__
+        if (!yc_core.empty()) {
+            const int c = sched_getcpu();
+            yc_main.store(c >= 0 && c < (int) yc_core.size() ? yc_core[c] : -1, std::memory_order_relaxed);
+        }
+#endif
+    }
+    // a CPU thread, before its part of a job
+    void yc_step() {
+#ifdef __linux__
+        const int m = yc_main.load(std::memory_order_relaxed);
+        if (m < 0) {
+            return;
+        }
+        const int c = sched_getcpu();
+        if (c < 0 || c >= (int) yc_core.size() || yc_core[c] != m) {
+            return;
+        }
+        cpu_set_t set;
+        CPU_ZERO(&set);
+        for (int i = 0; i < (int) yc_core.size(); ++i) {
+            if (yc_core[i] >= 0 && yc_core[i] != m) CPU_SET(i, &set);
+        }
+        pthread_setaffinity_np(pthread_self(), sizeof(set), &set);
+        n_yc_moves.fetch_add(1, std::memory_order_relaxed);
+#endif
+    }
+
     void helper_loop(int ith) {
         pin_self(ith);
         uint64_t seen = 0;
@@ -4892,6 +4952,7 @@ struct llama_moe_cache::impl {
                 return;
             }
             seen = e;
+            yc_step();
             pool_fn(ith);
             pool_done.fetch_add(1, std::memory_order_acq_rel);
         }
@@ -5098,6 +5159,7 @@ struct llama_moe_cache::impl {
             }
             if (any) {
                 spins = 0;
+                yc_step();   // after the answers: they do not wait for it
                 continue;
             }
             if (++spins < 4096 || db_spin) {
@@ -6666,6 +6728,14 @@ struct llama_moe_cache::impl {
         }
         lend_ig = lend_grps[0].ig;
         lend_bytes = covered;
+        {
+            // the lent slots are mapped again after each prompt: in large pieces
+            ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(devices[0].backend));
+            auto set_large = reg ? (void (*)(ggml_backend_buffer_t)) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_vmm_buffer_set_large") : nullptr;
+            if (set_large) {
+                set_large(bank_buf.get());
+            }
+        }
         LLAMA_LOG_INFO("%s: slot lending: %zu groups lend %.0f MiB (whole %.0f MiB chunks) to prompt batches' compute buffers\n",
             __func__, lend_grps.size(), covered/1048576.0, chunk/1048576.0);
     }
@@ -9552,6 +9622,7 @@ struct llama_moe_cache::impl {
             LLAMA_LOG_INFO("llama_moe_cache: CPU jobs after the uploads (LLAMA_MOE_CPU_AFTER_UP): %zu jobs waited %.1f us each\n", n_after_up, t_after_up_us/std::max<size_t>(n_after_up, 1));
         }
         if (pf && n_pf_layers > 0) {
+            LLAMA_LOG_INFO("llama_moe_cache: CPU threads moved off the main thread's core: %zu times\n", n_yc_moves.load());
             LLAMA_LOG_INFO("llama_moe_cache: prefill share: %zu layer calls, %zu of %zu missed experts on the CPU (%zu pairs), CPU %.0f us per expert, GPU %.0f us per upload (last), "
                 "per layer: plan %.0f us, CPU job %.0f us, GPU waited %.0f us, %zu mismatches, %zu experts read ahead by the fault threads\n",
                 n_pf_layers, n_pf_cpu, n_pf_stream, n_pf_pairs, pf_c_us, pf_g_us, t_pf_plan_us/n_pf_layers, t_pf_job_us/n_pf_layers, t_pf_wait_us/n_pf_layers, n_pf_mismatch, n_pf_touch);
@@ -9732,6 +9803,7 @@ bool llama_moe_cache::host_masks(int32_t il) const {
 }
 
 void llama_moe_cache::fetch_begin(int64_t n_tokens) {
+    pimpl->yc_note_main();
     pimpl->fetch_begin(n_tokens);
 }
 

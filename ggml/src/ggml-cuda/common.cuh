@@ -1459,6 +1459,18 @@ struct ggml_cuda_q8_cache_entry {
 static constexpr int    GGML_CUDA_Q8_CACHE_N    = 4;
 static constexpr size_t GGML_CUDA_Q8_CACHE_SIZE = 4u << 20; // per entry; larger inputs bypass the cache
 
+// tandem.cpp: planes of dense Q8_0 weights, see q8-dense.cu
+struct ggml_cuda_q8_dense_cache {
+    static constexpr size_t SIZE = (size_t) 48 << 20;
+    static constexpr int    N    = 8;
+    struct entry { const void * data = nullptr; int64_t k = 0, r = 0; size_t off = 0, size = 0; } e[N];
+    char *   mem    = nullptr;
+    size_t   pos    = 0;
+    int      next   = 0;
+    uint64_t gen    = 0;
+    bool     failed = false;
+};
+
 struct ggml_backend_cuda_context {
     int device;
     std::string name;
@@ -1469,6 +1481,20 @@ struct ggml_backend_cuda_context {
     const ggml_tensor * li_dst = nullptr;
     const ggml_tensor * li_src = nullptr;
     const ggml_tensor * li_ids = nullptr;
+
+    // tandem.cpp: the pairs of the last MUL_MAT_ID sorted by expert, for the next one with the same ids (a layer's gate/up, then down), see
+    // ggml_cuda_mul_mat_q; valid within one graph evaluation (q8_cache_epoch). mem is allocated once: captured CUDA graphs keep its address
+    struct {
+        char * mem = nullptr;
+        const ggml_tensor * ids = nullptr;
+        const void * data = nullptr;
+        uint64_t epoch = 0;
+        int64_t  ne02 = 0, n_pairs = 0;
+        int      J = 0, stream = -1;
+        bool     inverse = false;      // the token -> sorted row map is there too
+    } mmid_sort;
+
+    ggml_cuda_q8_dense_cache q8_dense;
 
     ggml_cuda_q8_cache_entry q8_cache[GGML_CUDA_Q8_CACHE_N];
     char *   q8_cache_mem  = nullptr; // allocated once: captured CUDA graphs keep these addresses

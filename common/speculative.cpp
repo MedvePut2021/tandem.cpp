@@ -1969,6 +1969,10 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         std::vector<llama_token> tok;
         std::vector<llama_pos>   pos;
         std::vector<float>       h; // [n][n_embd], the target row each token pairs with
+        // or, after a large batch: all rows in the target's buffer, the first in its lead row (valid for one more target decode)
+        const float * h_ref = nullptr;
+        int64_t       gen   = 0;
+        const float * row(size_t k, int n_embd) const { return (h_ref ? h_ref : h.data()) + k*n_embd; }
     };
     bool defer = false;
     std::vector<mtp_stash> stash; // per seq
@@ -1978,12 +1982,32 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
     std::vector<mtp_stash> & take_stash() {
         stash_spare.swap(stash);
         stash.resize(n_seq);
-        for (auto & st : stash) { st.tok.clear(); st.pos.clear(); st.h.clear(); }
+        for (auto & st : stash) { st.tok.clear(); st.pos.clear(); st.h.clear(); st.h_ref = nullptr; }
         return stash_spare;
     }
     // verify rows kept per seq: accept() reads row min(n_accepted, n_rows - 1), n_accepted <= n_max; the last row is kept
     // at index verify_keep() when a batch has more rows (prompt chunks: copying all of them cost up to ~110 ms)
     int32_t verify_keep() const { return this->params.n_max + 2; }
+
+    // the target has run at most one decode since the stash was made (every target decode is followed by process())
+    // else the draft's memory gets rows of other tokens: worse drafts, the output stays exact
+    void stash_ref_check(const mtp_stash & st) const {
+        if (llama_get_embeddings_nextn_gen(params.ctx_tgt) > st.gen + 1) {
+            SPC_WRN("%s", "the target's rows of a deferred batch were overwritten: worse drafts\n");
+        }
+    }
+
+    // the last row of a prompt batch that was not waited for: read into pending_h before anything uses that
+    const float * pend_ref = nullptr;
+    int64_t       pend_gen = 0;
+    void resolve_pending() {
+        if (!pend_ref) { return; }
+        const int64_t gen = llama_get_embeddings_nextn_gen(params.ctx_tgt);
+        if (gen == pend_gen) { llama_synchronize(params.ctx_tgt); }     // else a later decode has waited for it
+        if (gen > pend_gen + 1) { SPC_WRN("%s", "the target's last prompt row was overwritten: worse drafts for a moment\n"); }
+        std::memcpy(pending_h[0].data(), pend_ref, (size_t) n_embd * sizeof(float));
+        pend_ref = nullptr;
+    }
 
     // decode whatever is stashed (no outputs), e.g. a prompt ubatch followed by another one
     bool flush_stash() {
@@ -1995,6 +2019,14 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         llama_prof_scope lc_prof_take("mtp.flush.take");
         const std::vector<mtp_stash> & hold = take_stash();
         batch.clear();
+        bool by_ref = false;
+        for (const auto & st : hold) {
+            if (st.h_ref) {
+                by_ref = true;
+                stash_ref_check(st);
+            }
+        }
+        batch.state_ref = by_ref;   // the rows stay where they are until the decode below
         lc_prof_take.~llama_prof_scope(); new (&lc_prof_take) llama_prof_scope("mtp.flush.build");
         for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
             const auto & st = hold[seq_id];
@@ -2010,7 +2042,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             }
             for (size_t k = 0; k < st.tok.size(); ++k) {
                 const int32_t idx = batch.add(st.tok[k], st.pos[k], seq_id, false);
-                batch.set_embd_state(idx, { st.h.data() + k*n_embd, 1, (size_t) n_embd });
+                batch.set_embd_state(idx, { st.row(k, n_embd), 1, (size_t) n_embd });
             }
         }
         lc_prof_take.~llama_prof_scope(); new (&lc_prof_take) llama_prof_scope("mtp.flush.none");
@@ -2035,6 +2067,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             SPC_ERR("llama_process(ctx_dft) for the deferred batch failed rc=%d\n", (int) rc);
         }
         batch.clear();
+        batch.state_ref = false;
         return rc == 0;
     }
     // target h rows on the device (llama_set_embeddings_nextn_dev): the catch-up in process() reads row k - 1 of the last
@@ -2120,6 +2153,13 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         verify_h_rows.assign(n_seq, 0);
 
         defer = getenv("LLAMA_MTP_DEFER") != nullptr && atoi(getenv("LLAMA_MTP_DEFER")) != 0 && !is_mem_shared && !chain_heads;
+        {
+            // process() then decodes a long prompt's rows by reference, in one run
+            const auto on = [](const char * name) { return !getenv(name) || atoi(getenv(name)) != 0; };
+            if (defer && n_seq == 1 && !chain_heads && on("LLAMA_MTP_PROMPT_NOW") && on("LLAMA_MTP_STATE_REF")) {
+                llama_set_embeddings_nextn_run_reader(ctx_tgt, ctx_dft);
+            }
+        }
         stash.assign(n_seq, {});
         if (defer) {
             SPC_TRC("%s", "- deferred catch-up decode (LLAMA_MTP_DEFER)\n");
@@ -2210,6 +2250,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         auto * ctx_dft = this->params.ctx_dft;
 
         const size_t row_bytes = (size_t) n_embd * sizeof(float);
+        resolve_pending();
 
         // LLAMA_MTP_PROMPT_NOW (default 1; 0: stash as before): a prompt batch (more tokens than the draft's ubatch) is not stashed: the draft
         // decodes it now, straight from the target's host rows. The stash copied every row (~10 KB a token, 166 ms for 16k
@@ -2241,15 +2282,35 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         const bool use_defer = defer && !now && !batch_in.has_embd();
         if (use_defer) {
             // an earlier stash (no draft since) is decoded first, in order
+            bool by_ref = false;
+            // a prompt batch of one sequence: its rows stay in the target's buffer and are not waited for, the next batch is prepared meanwhile
+            const float * h_lazy = n_seq == 1 && n_tokens >= 512 && i_batch_beg[0] == 0 && i_batch_end[0] == n_tokens - 1 && !is_mem_shared
+                ? llama_get_embeddings_nextn_lazy(ctx_tgt, ctx_dft) : nullptr;
             {
                 LC_PROF("mtp.proc.flush");
+                by_ref = stash[0].h_ref != nullptr;
                 if (!flush_stash()) {
                     return false;
                 }
             }
+            if (h_lazy) {
+                auto & st = stash[0];
+                for (int k = 0; k < n_tokens; ++k) {
+                    st.tok.push_back(batch_in.tokens[k].id);
+                    st.pos.push_back(batch_in.tokens[k].pos[0]);
+                }
+                float * lead = const_cast<float *>(h_lazy) - n_embd;
+                std::memcpy(lead, pending_h[0].data(), row_bytes);
+                st.h_ref = lead;
+                st.gen   = pend_gen = llama_get_embeddings_nextn_gen(ctx_tgt);
+                pend_ref = h_lazy + (size_t) (n_tokens - 1) * n_embd;
+                verify_h_rows[0] = 0;   // nothing to accept from a prompt batch
+                return true;
+            }
             {
                 LC_PROF("mtp.proc.sync_tgt");
                 llama_synchronize(ctx_tgt);
+                if (by_ref) { llama_synchronize(ctx_dft); }   // its uploads read the rows the next target decode overwrites; done long ago
             }
             llama_prof_scope lc_prof_p("mtp.proc.h_tgt");
             const float * h_tgt = llama_get_embeddings_nextn(ctx_tgt);
@@ -2259,20 +2320,28 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             const bool one_run = n_seq == 1 && i_batch_beg[0] == 0 && i_batch_end[0] == n_tokens - 1;
             if (one_run) {
                 auto & st = stash[0];
-                st.h.reserve(st.h.size() + (size_t) n_tokens * n_embd);
+                const int64_t gen = n_tokens >= 512 && st.tok.empty() ? llama_get_embeddings_nextn_gen(ctx_tgt) : -1;
+                if (gen < 0) { st.h.reserve(st.h.size() + (size_t) n_tokens * n_embd); }
                 st.tok.reserve(st.tok.size() + n_tokens);
                 st.pos.reserve(st.pos.size() + n_tokens);
                 for (int k = 0; k < n_tokens; ++k) {
                     st.tok.push_back(batch_in.tokens[k].id);
                     st.pos.push_back(batch_in.tokens[k].pos[0]);
                 }
-                st.h.insert(st.h.end(), pending_h[0].data(), pending_h[0].data() + n_embd);
-                st.h.insert(st.h.end(), h_tgt, h_tgt + (size_t) (n_tokens - 1) * n_embd);
+                if (gen >= 0) {
+                    float * lead = const_cast<float *>(h_tgt) - n_embd;
+                    std::memcpy(lead, pending_h[0].data(), row_bytes);
+                    st.h_ref = lead;
+                    st.gen   = gen;
+                } else {
+                    st.h.insert(st.h.end(), pending_h[0].data(), pending_h[0].data() + n_embd);
+                    st.h.insert(st.h.end(), h_tgt, h_tgt + (size_t) (n_tokens - 1) * n_embd);
+                }
             } else {
                 for (int k = 0; k < n_tokens; ++k) {
                     const auto & t = batch_in.tokens[k];
                     auto & st = stash[t.seq_id];
-                    const float * h_row = k == i_batch_beg[t.seq_id] ? pending_h[t.seq_id].data() : h_tgt + (size_t) (k - 1) * n_embd;
+                    const float * h_row = k == i_batch_beg[t.seq_id] ? pending_h[t.seq_id].data() : h_tgt + (ptrdiff_t) (k - 1) * n_embd;
                     st.tok.push_back(t.id);
                     st.pos.push_back(t.pos[0]);
                     st.h.insert(st.h.end(), h_row, h_row + n_embd);
@@ -2311,6 +2380,9 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             }
 
             const float * h_tgt = dev_rows ? nullptr : llama_get_embeddings_nextn(ctx_tgt);
+            // a prompt batch of one sequence: its rows as one block (the batch then copies none of them)
+            const bool lead = now && n_seq == 1 && i_batch_beg[0] == 0 && i_batch_end[0] == n_tokens - 1;
+            if (lead) { std::memcpy(const_cast<float *>(h_tgt) - n_embd, pending_h[0].data(), row_bytes); }
 
             for (int k = 0; k < n_tokens; ++k) {
                 const auto & t = batch_in.tokens[k];
@@ -2327,9 +2399,9 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                     continue;
                 }
 
-                const float * h_row = k == i_batch_beg[seq_id]
+                const float * h_row = k == i_batch_beg[seq_id] && !lead
                     ? pending_h[seq_id].data()
-                    : h_tgt + (size_t) (k - 1) * n_embd;
+                    : h_tgt + (ptrdiff_t) (k - 1) * n_embd;
 
                 batch.set_embd_state(idx, { h_row, 1, (size_t) n_embd });
             }
@@ -2450,6 +2522,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
 
     void draft(common_speculative_draft_params_vec & dparams) override {
         auto & ctx_dft = params.ctx_dft;
+        resolve_pending();
 
         // a stash that does not end right before the draft position, or would not fit one batch together with the
         // draft tokens, is decoded on its own first
@@ -2458,7 +2531,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         bool flush = n_stash + n_seq > (size_t) llama_n_batch(ctx_dft);
         for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq && !flush; ++seq_id) {
             const auto & st = stash[seq_id];
-            flush = !st.tok.empty() && (!dparams[seq_id].drafting || st.pos.back() + 1 != dparams[seq_id].pos0);
+            flush = !st.tok.empty() && (!dparams[seq_id].drafting || st.pos.back() + 1 != dparams[seq_id].pos0 || st.h_ref);
         }
         if (flush) {
             flush_stash();
@@ -2791,6 +2864,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
 
         const size_t row_bytes = (size_t) n_embd * sizeof(float);
         data.resize(row_bytes);
+        const_cast<common_speculative_impl_draft_mtp *>(this)->resolve_pending();
         std::memcpy(data.data(), pending_h[seq_id].data(), row_bytes);
         return true;
     }
@@ -2804,6 +2878,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         if (data.size() != row_bytes) {
             return;
         }
+        if (seq_id == 0) { pend_ref = nullptr; }
         std::memcpy(pending_h[seq_id].data(), data.data(), row_bytes);
     }
 };
