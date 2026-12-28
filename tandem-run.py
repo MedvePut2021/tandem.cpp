@@ -634,15 +634,16 @@ def choose_flags_tserver(hw, m, args, calib=None):
         elif kind == "qwen4-mtp":
             n, why = 3, "3 drafts"
         if n:
-            if calib and calib.get("draft_n"):
-                n, why = calib["draft_n"], "from calibration (%s)" % calib.get("date", "?")
-                p.add(f"--spec-draft-n-max {n}", why)
             p.draft_n = n
+            # the rule's own count is not passed on: with the flag, tandem-server would not vary the draft count itself (Qwen4)
+            if calib and calib.get("draft_n") and calib["draft_n"] != n:
+                p.draft_n = calib["draft_n"]
+                p.add(f"--spec-draft-n-max {p.draft_n}", "from calibration (%s)" % calib.get("date", "?"))
     elif m.embedded_mtp:
         p.reasons.append(("(MTP layer in the GGUF)", "tandem-server drafts with the model's own MTP layer: no separate head"))
         if kind == "qwen4-mtp":
             p.draft_n = 3
-            if calib and calib.get("draft_n"):
+            if calib and calib.get("draft_n") and calib["draft_n"] != p.draft_n:
                 p.draft_n = calib["draft_n"]
                 p.add(f"--spec-draft-n-max {p.draft_n}", "from calibration (%s)" % calib.get("date", "?"))
     elif off:
@@ -959,6 +960,10 @@ def start_server(argv, env, log_path):
     return subprocess.Popen(argv, env=env, stdout=open(log_path, "w"), stderr=subprocess.STDOUT, start_new_session=True)
 
 
+def calib_name(c):
+    return "no drafts" if c.get("draft_n") == 0 else "drafts by the head's confidence" if c.get("varies") else f"draft n_max={c.get('draft_n')}"
+
+
 def calibrate(hw, m, args, plan, env_argv_fn):
     """Boot once with the rule's choice, measure; then without drafts (always: whether drafts pay depends on the model, the
     card, the RAM and the context, e.g. Qwen4 on 6 GB at 64k: 37 tok/s with the head, 85 without); then neighbouring draft
@@ -971,6 +976,10 @@ def calibrate(hw, m, args, plan, env_argv_fn):
     # search: the rule's n, then climb (n+1, n+2, ...) while each step wins by >= 3%; if n+1 is not 3% better, try n-1 once,
     # but only with an explicit --calibrate (it costs one more restart, beyond the first-run budget)
     queue, tried, n_max_try = [plan.draft_n, 0], set(), (plan.draft_n or 0) + 2   # >3 tokens may need a bigger margin (README)
+    varies = False      # tandem-server varies the draft count by the head's confidence: only drafts against no drafts is left to measure
+    if is_tserver(args.server_bin):
+        argv, env = env_argv_fn(choose_flags(hw, m, args, calib={"draft_n": plan.draft_n}))
+        varies = any("LLAMA_MTP_CUM=" in x for x in server_plan(argv, env) or [])
     while queue:
         n = queue.pop(0)
         if n in tried or n > n_max_try or (n is not None and n != 0 and n < 2):
@@ -981,7 +990,8 @@ def calibrate(hw, m, args, plan, env_argv_fn):
             break
         pl = choose_flags(hw, m, args, calib={"draft_n": n} if n is not None else None)
         argv, env = env_argv_fn(pl)
-        say(f"calibration: starting server" + (" without drafts" if n == 0 else f" with draft n_max={n}" if n else ""))
+        what = "no drafts" if n == 0 else "drafts by the head's confidence" if varies else f"n_max={n}"
+        say("calibration: starting server" + (" without drafts" if n == 0 else " with drafts by the head's confidence" if varies else f" with draft n_max={n}" if n else ""))
         proc = start_server(argv, env, log)
         try:
             if not wait_ready(proc, args.port):
@@ -989,11 +999,11 @@ def calibrate(hw, m, args, plan, env_argv_fn):
                 break
             measure(args.port, 64)           # warm-up (graphs, caches)
             tps = measure(args.port)
-            say(f"calibration: " + ("no drafts" if n == 0 else f"n_max={n}") + f": {tps:.1f} tok/s")
+            say(f"calibration: {what}: {tps:.1f} tok/s")
             results[n if n is not None else 0] = tps
         finally:
             stop_group(proc)
-        if n is None or n == 0 or n not in results:
+        if n is None or n == 0 or n not in results or varies:
             continue
         base = results[plan.draft_n]
         if n == plan.draft_n:
@@ -1009,7 +1019,7 @@ def calibrate(hw, m, args, plan, env_argv_fn):
     best = max(results, key=results.get)
     if plan.draft_n in results and results[best] < results[plan.draft_n] * 1.02:
         best = plan.draft_n          # inside noise: keep the rule's choice
-    return {"draft_n": best, "tok_s": results, "date": time.strftime("%Y-%m-%d"), "gpu": hw.gpu,
+    return {"draft_n": best, "varies": varies, "tok_s": results, "date": time.strftime("%Y-%m-%d"), "gpu": hw.gpu,
             "elapsed_s": round(time.time() - t_start)}
 
 
@@ -1120,7 +1130,7 @@ def main(argv=None):
     calib = None if (args.calibrate or args.no_calibrate) else load_calib(key)
     plan = choose_flags(hw, m, args, calib)
     state = ("disabled (--no-calibrate)" if args.no_calibrate else
-             f"cached ({calib['date']}, key {key}): " + ("no drafts" if calib.get("draft_n") == 0 else f"draft n_max={calib.get('draft_n')}") if calib else
+             f"cached ({calib['date']}, key {key}): " + calib_name(calib) if calib else
              f"will run on first start (key {key})" if plan.draft_n else
              "nothing to calibrate for this plan (no switchable candidates)")
     mk = lambda pl: build_command(hw, args, pl)
@@ -1136,7 +1146,7 @@ def main(argv=None):
         res = calibrate(hw, m, args, plan, mk)
         if res:
             save_calib(key, res)
-            say(f"calibration saved to {CACHE_DIR}/{key}.json: best " + ("without drafts" if res["draft_n"] == 0 else f"draft n_max={res['draft_n']}"))
+            say(f"calibration saved to {CACHE_DIR}/{key}.json: best " + calib_name(res))
             plan = choose_flags(hw, m, args, res)
             argv_, env = mk(plan)
     say("== Launching ==")

@@ -136,6 +136,11 @@ struct tandem_plan {
         if (getenv(k) != nullptr) {
             return;
         }
+        for (const auto & e : env) {
+            if (e.first == k) {
+                return;     // the first rule wins
+            }
+        }
         env.emplace_back(k, val);
         lines.emplace_back(std::string(k) + "=" + val, why);
     }

@@ -126,7 +126,7 @@ class T(unittest.TestCase):
         orig = (tr.start_server, tr.wait_ready, tr.measure, tr.stop_group, tr.CACHE_DIR)
         cur = {}
         def start(argv, env, log):
-            cur["n"] = int(argv[argv.index("--spec-draft-n-max") + 1]) if "--spec-draft-n-max" in argv else 0   # 0 = no drafts
+            cur["n"] = int(argv[argv.index("--spec-draft-n-max") + 1]) if "--spec-draft-n-max" in argv else 0 if "none" in argv else 3   # 0 = no drafts; no count given: tandem-server's rule
             tried.append(cur["n"]); return P()
         tr.start_server, tr.wait_ready, tr.stop_group = start, (lambda p, port, timeout=0: True), (lambda p: None)
         tr.measure = lambda port, n=200: speeds[cur["n"]]
@@ -146,6 +146,21 @@ class T(unittest.TestCase):
     def test_calibration_climbs(self):
         res, tried = self._calib({0: 50, 3: 100, 4: 105, 5: 112}, calibrate=False)
         self.assertEqual(tried, [3, 0, 4, 5]); self.assertEqual(res["draft_n"], 5)
+    def test_calibration_varying_drafts(self):   # tandem-server varies Qwen4's draft count itself: the launcher must not pin it
+        a = tr.parse_args(["--model", "qwen4", "--dry-run", "--server-bin", "/x/tandem-server", "--fake-hw", json.dumps(PROFILES["i5-5070ti-32"])])
+        hw, m = tr.make_plan(a); pl = tr.choose_flags(hw, m, a); tried = []
+        orig = (tr.start_server, tr.wait_ready, tr.measure, tr.stop_group, tr.CACHE_DIR, tr.server_plan)
+        def start(argv, env, log):
+            self.assertNotIn("--spec-draft-n-max", argv); tried.append("none" not in argv); return None
+        tr.start_server, tr.wait_ready, tr.stop_group = start, (lambda p, port, timeout=0: True), (lambda p: None)
+        tr.measure = lambda port, n=200: 100 if tried[-1] else 60
+        tr.CACHE_DIR = "/tmp/tandem-test-cache"; tr.server_plan = lambda argv, env: ["  LLAMA_MTP_CUM=0.30   ..."]
+        try:
+            res = tr.calibrate(hw, m, a, pl, lambda p: (["/x/tandem-server", *p.args], {}))
+        finally:
+            tr.start_server, tr.wait_ready, tr.measure, tr.stop_group, tr.CACHE_DIR, tr.server_plan = orig
+        self.assertEqual(tried, [True, False]); self.assertTrue(res["varies"])
+        self.assertNotIn("--spec-draft-n-max", " ".join(tr.choose_flags(hw, m, a, res).args))
     def test_calibration_off_wins(self):   # no drafts is always tried (Qwen4 6 GB at 64k: 37 with the head, 85 without)
         res, tried = self._calib({0: 85, 3: 37, 4: 30}, calibrate=False)
         self.assertEqual(tried, [3, 0, 4]); self.assertEqual(res["draft_n"], 0)
