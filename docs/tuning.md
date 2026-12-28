@@ -11,15 +11,21 @@ equivalent llama-server command without starting anything. `TANDEM_NO_DEFAULTS=1
 
 | Flag | When |
 |---|---|
-| `-ngl 99` | always |
-| `-c 16384` | always (Qwen4-35B on a card under 6 GB: `-c 8192 -ub 256`) |
+| `-ngl 99`, `-bs` | always |
+| `-c 16384` | always (Qwen4-35B on a card under 5.5 GiB: `-c 8192 -ub 256`) |
 | `-cmoe --moe-cache-mib auto` | the model does not fit in VRAM, and you gave none of `-cmoe`, `-ncmoe`, `-ot`, `--moe-cache-mib` |
 | `-np 1` | always |
 | `-lm none` | RAM ≥ model + 12 GiB |
 | `--cache-ram 0` | RAM < model + 8 GiB |
-| `--spec-type draft-mtp`, `--spec-draft-sampling probabilistic`, `-bs`, `-ot '^token_embd\.weight=<GPU>'`, `LLAMA_MTP_DRAFT_VOCAB=100000` | the draft is an MTP head for this model (same architecture, no layers of its own) |
-| `--spec-draft-n-max 3` or `4` | 4 with a card over 24 GB and more than 10 cores, else 3 (Qwen4-35B: always 3) |
-| `LLAMA_MOE_DRAFT_CUT=auto`, `LLAMA_MOE_VRAM_FREQ=auto` | Qwen4-35B with its MTP head |
+| `--spec-type draft-mtp`, `--spec-draft-sampling probabilistic`, `-ot '^token_embd\.weight=<GPU>'`, `LLAMA_MTP_DRAFT_VOCAB=100000` | the draft is an MTP head for this model (same architecture, no layers of its own) |
+| `--spec-draft-n-max 3` or `4` | 4 with a card over 24 GB and more than 10 cores, else 3 |
+| `--spec-draft-n-max 4`, `LLAMA_MTP_CUM=0.30` (0.60 up to 8 GB), `LLAMA_MOE_DRAFT_CUT=0` | Qwen4-35B with the separate MTP head on one NVIDIA card of the RTX 20 series or newer: up to 4 drafts, fewer when the head is unsure. Give `--spec-draft-n-max` for a fixed count |
+| `--spec-draft-n-max 3`, `LLAMA_MOE_DRAFT_CUT=auto` | Qwen4-35B with its MTP head on other cards (AMD, GTX 10 series) |
+| `LLAMA_MOE_VRAM_FREQ=auto`, `LLAMA_SRV_KEEP_SAMPLER=1`, `LLAMA_KV_N_PAD=2048` | Qwen4-35B with its MTP head (the last two: NVIDIA RTX 20 series or newer) |
+| `LLAMA_MTP_GRAFT=1`, `LLAMA_MTP_SHARE_CACHE=1` and a few sizes | Qwen4-35B with its MTP head on 6 and 8 GB NVIDIA cards: the head uses the model's expert cache. The word embedding also stays in RAM there |
+| `LLAMA_LM_UBATCH=1024` and a few sizes | Qwen4-35B on a 6 GB NVIDIA card: long prompts layer by layer (other 6 GB cards: `-ub 256`) |
+| `-ctxcp 4`, `LLAMA_MOE_ARENA_RESERVE_MIB` | Qwen4-35B on 6 and 8 GB NVIDIA cards with little RAM: fewer saved context states, more RAM for experts |
+| `-ub 2048` | Qwen4-35B, when all experts fit in VRAM (32 GB cards) |
 | no MTP head, unless you give `-md` (under 5.5 GiB then `-otd _exps=CPU`, `LLAMA_MTP_DRAFT_VOCAB=32000`) | Qwen4-35B on a card under 5.5 GiB, or under 7.5 GiB with `-c` above 32768 |
 | `--spec-type draft-eagle3` | the draft is an EAGLE3 draft for this model, and the CPU has 10+ cores or you gave `-md` |
 
@@ -28,13 +34,15 @@ to pick one with `-md`. RAM is the lower of the machine's and a container limit;
 
 ### The same with llama-server
 
-What tandem-server runs on an RTX 5070 Ti with 64 GB (Qwen4-35B) and an RTX 5090 with 128 GB and 14 cores (the other two):
+What tandem-server runs on an RTX 5070 Ti with 64 GB (Qwen4-35B) and an RTX 5090 with 128 GB and 14 cores (the other two).
+`--tandem-plan` prints the exact command for your machine:
 
 ```
-LLAMA_MTP_DRAFT_VOCAB=100000 LLAMA_MOE_DRAFT_CUT=auto LLAMA_MOE_VRAM_FREQ=auto llama-server \
+LLAMA_MTP_DRAFT_VOCAB=100000 LLAMA_MTP_CUM=0.30 LLAMA_MOE_DRAFT_CUT=0 LLAMA_MOE_VRAM_FREQ=auto LLAMA_MTP_UBATCH_LENT=2048 \
+LLAMA_SRV_KEEP_SAMPLER=1 LLAMA_KV_N_PAD=2048 GGML_CUDA_L2_WARM=-1 GGML_CUDA_SHEXP_STREAM=1 GGML_CUDA_SIDE_WARM=-1 llama-server \
   -m models/UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf -md models/MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf \
   -ngl 99 -c 16384 -cmoe --moe-cache-mib auto -np 1 -lm none \
-  --spec-type draft-mtp --spec-draft-sampling probabilistic --spec-draft-n-max 3 -bs -ot '^token_embd\.weight=CUDA0'
+  --spec-type draft-mtp --spec-draft-sampling probabilistic --spec-draft-n-max 4 -bs -ot '^token_embd\.weight=CUDA0'
 
 LLAMA_MTP_DRAFT_VOCAB=100000 llama-server \
   -m models/IQ3_S/Qwen3.8-Flash-Next-GSQ-RCO-IQ3_S-00001-of-00002.gguf -md models/qwen38-mtp-outq4_K-expsq4_K.gguf \
@@ -45,7 +53,7 @@ llama-server -m models/gpt-oss-120b-MXFP4.gguf -md models/eagle3-gpt-oss-120b-Q8
   -ngl 99 -c 16384 -cmoe --moe-cache-mib auto -np 1 -lm none --spec-type draft-eagle3 --spec-draft-n-max 4
 ```
 
-- `--spec-draft-n-max 3` is best on 16–24 GB cards and 6–10 core CPUs; 4 on 32 GB and larger cards.
+- Without the confidence rule, `--spec-draft-n-max 3` is best on 16–24 GB cards and 6–10 core CPUs, 4 on 32 GB and larger cards.
 - `--spec-draft-sampling probabilistic` keeps sampled output exact (rejection sampling) and acceptance high at the model's
   default temperature.
 - `-bs` (backend sampling) and the token embedding on the GPU (`-ot ...=CUDA0`; `ROCm0` on AMD) are needed for the MTP head's speed.
@@ -99,10 +107,10 @@ real hardware).
 
 ### Calibration
 
-The first start for a machine, model and server build loads the model once per candidate draft count (the server cannot change it
-per request), measures decode speed on three short prompts, keeps the fastest and saves it to
-`~/.cache/tandem/<key>.json` (`$TANDEM_CACHE_DIR` moves it). It adds about 1-2 minutes after the first model load. Later starts reuse it.
-`--calibrate` redoes it and also tries one fewer draft token; `--no-calibrate` skips it and uses the rules.
+The first start for a machine, model and server build measures decode speed on three short prompts with drafts and without them,
+keeps the faster setup and saves it to `~/.cache/tandem/<key>.json` (`$TANDEM_CACHE_DIR` moves it). The model is loaded once for
+each. Where the draft count is fixed (every model but Qwen4-35B), it also tries one more draft token. Later starts reuse the result.
+`--calibrate` redoes it, and with a fixed count also tries one fewer; `--no-calibrate` skips it and uses the rules.
 
 ### Notes the plan may print
 
@@ -166,3 +174,23 @@ The server applies these when the variable is unset (logged at startup); `VAR=0`
 | `LLAMA_PLE_GPU` | `1` | per-layer embeddings read by the GPU from pinned host memory |
 | `LLAMA_PLE_GPU_COPY` | auto | Linux 6.8+ (file mmaps cannot be pinned): copy the table to pinned memory, only when the RAM holds the model + 8 GiB |
 
+### New in v0.8.0
+
+Most of these were measured with Qwen4-35B-A3B and are on only where they helped; `0` turns each off unless the table says otherwise.
+
+| Variable | Default | What |
+|---|---|---|
+| `LLAMA_MOE_ZERO_SPLIT` | auto | decode without a CPU stop per layer. On for Qwen4-35B-A3B with the expert cache on one NVIDIA card (RTX 20 series or newer) and RAM that holds the experts; `1`: also elsewhere (Qwen3.8 is slower with it) |
+| `LLAMA_LAYER_MAJOR` | auto | long prompts run layer by layer. On for Qwen4 and Qwen3.8 on one NVIDIA card, and for those and DeepSeek-V4.1 when the RAM cannot hold the experts |
+| `LLAMA_MOE_STREAM_USED` | `2048` | Qwen4 and Qwen3.8: a prompt of 513 up to this many tokens copies only the experts it uses |
+| `LLAMA_MOE_SMALL_SPLIT` | on | follow-ups of 9 to 32 tokens run in pieces of 8 that share the missed experts with the CPU |
+| `LLAMA_MOE_CPU_KQ` | on | Q4_K, Q5_K and Q6_K experts on the CPU: unpacked once for all tokens that share them |
+| `LLAMA_MOE_WILLNEED` | auto | experts in a mapped file: the ones a layer missed are read ahead from the SSD in parallel (Windows with a model larger than RAM) |
+| `LLAMA_MOE_STREAM_FILE` | auto | long prompts read each layer straight from the file, not through page faults (same case) |
+| `LLAMA_PLE_GPU_FILE` | auto | `1`: the GPU reads the n-gram table from the model file's pages, as in v0.7.3. On AMD this can freeze the server when RAM is nearly full |
+| `GGML_CUDA_HOST_ANON` | on | Linux: pinned RAM comes from ordinary memory, which the kernel does not try to move |
+| `GGML_CUDA_L2_WARM`, `GGML_CUDA_SIDE_WARM`, `GGML_CUDA_SHEXP_STREAM` | set by tandem-server | the GPU loads the next weights into its cache while it waits, and runs the shared expert beside the others |
+| `GGML_CUDA_Q8_DENSE` | on | RTX 50 cards: prompt kernel for 8-bit matrices |
+| `LLAMA_MTP_EXPS_GPU` | on | the model's own MTP layer keeps its experts on the GPU |
+| `LLAMA_MTP_CUM` | set by tandem-server | keep drafting while the chance that all drafts so far hold is at least this |
+| `TANDEM_VAR_DRAFT`, `TANDEM_SHARE8`, `TANDEM_LOWRAM8`, `TANDEM_PROMPT6` | on | parts of tandem-server's plan: confidence-based drafts, the shared expert cache at 8 GB, the 8 GB plan for little RAM, layer-by-layer prompts at 6 GB |
