@@ -1597,6 +1597,7 @@ void llm_graph_input_sampling::set_input(const llama_ubatch * ubatch) {
         auto & sampler = samplers[seq_id];
 
         if (sampler->iface->backend_set_input) {
+            llama_sampler_graph_inputs_restore(inputs[seq_id]);
             sampler->iface->backend_set_input(sampler);
         }
     }
@@ -5390,8 +5391,7 @@ void llm_graph_context::build_sampling() const {
     std::array<ggml_tensor *, 2> outs;
     outs[0] = res->t_logits;
 
-    auto inp_sampling = std::make_unique<llm_graph_input_sampling>(samplers);
-    res->add_input(std::move(inp_sampling));
+    auto * inp_sampling = (llm_graph_input_sampling *) res->add_input(std::make_unique<llm_graph_input_sampling>(samplers));
 
     std::map<llama_seq_id, std::vector<uint32_t>> sampling_rows;
     uint32_t n_rows = 0;
@@ -5481,6 +5481,10 @@ void llm_graph_context::build_sampling() const {
                 ggml_build_forward_select(gf, outs.data(), outs.size(), i_out);
             }
         }
+    }
+
+    for (const auto & [seq_id, sampler] : samplers) {
+        llama_sampler_graph_inputs_save(sampler, inp_sampling->inputs[seq_id]);
     }
 
     // TODO: Call backend_accept after all samplers have been applied.

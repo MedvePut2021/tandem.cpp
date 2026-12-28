@@ -44,3 +44,16 @@ struct llama_sampler * llama_sampler_init_dry_testing(
         int32_t dry_allowed_length,
         int32_t dry_penalty_last_n,
         const std::vector<std::vector<llama_token>> & seq_breakers);
+
+// llama-moe: the input tensors a backend sampler made for one graph. A sampler remembers only those of the graph built last; with several
+// graphs kept for reuse (LLAMA_GRAPH_POOL) each graph saves its own and puts them back before its inputs are set
+struct llama_sampler_graph_inputs {
+    struct entry {
+        struct llama_sampler * smpl;
+        std::vector<struct ggml_tensor *> t;
+    };
+    std::vector<entry> entries;
+};
+
+void llama_sampler_graph_inputs_save(struct llama_sampler * smpl, llama_sampler_graph_inputs & out);
+void llama_sampler_graph_inputs_restore(const llama_sampler_graph_inputs & in);

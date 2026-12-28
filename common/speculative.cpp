@@ -2563,7 +2563,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         // LLAMA_MTP_CUM=<th> (hydev, opt-in): the cumulative draft-length rule (as Basalt's draft_cum.hpp): draft j stays
         // while prod_{i<=j} acc(p_i) >= th, acc = the observed acceptance by the draft token's probability bin; a middling
         // first draft is still proposed, a long run of merely high probabilities stops once the joint chance decays. Only
-        // what is proposed changes (rejection sampling keeps the output exact). LLAMA_MTP_PMIN_FLOOR still applies.
+        // what is proposed changes (exact with rejection sampling as long as the stop does not depend on the drawn token). LLAMA_MTP_PMIN_FLOOR still applies.
         static const float cum_th = getenv("LLAMA_MTP_CUM") ? (float) atof(getenv("LLAMA_MTP_CUM")) : 0.0f;
         std::vector<float> cum_c(n_seq, 1.0f);
 
@@ -2639,10 +2639,9 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                     continue;
                 }
                 if (cum_th > 0.0f && dparams.at(seq_id).result->size() >= pmin_floor) {
-                    float pd = 0.0f;
-                    for (size_t k = 0; k < cur_p->size; ++k) {
-                        if (cur_p->data[k].id == id) { pd = cur_p->data[k].p; break; }
-                    }
+                    // the head's top probability, never the drawn token's: dropping a draft because of WHICH token was drawn biases sampled
+                    // output (p = q = 60/40: the first token came out 84% of the time; 2026-12-26). Greedy: the same number
+                    const float pd = cur_p->data[0].p;
                     const float acc = pd < 0.30f ? 0.12f : pd < 0.50f ? 0.26f : pd < 0.70f ? 0.43f : pd < 0.80f ? 0.51f
                                     : pd < 0.90f ? 0.59f : pd < 0.95f ? 0.66f : pd < 0.99f ? 0.79f : 0.96f;
                     cum_c[seq_id] *= acc;

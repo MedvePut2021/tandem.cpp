@@ -731,6 +731,8 @@ static void llama_sampler_chain_free(struct llama_sampler * smpl) {
     delete chain;
 }
 
+static int32_t llama_sampler_top_k_of(const struct llama_sampler * smpl); // 0: not a top-k sampler
+
 static bool llama_sampler_chain_backend_init(
         struct llama_sampler       * smpl,
         ggml_backend_buffer_type_t   buft,
@@ -761,6 +763,14 @@ static bool llama_sampler_chain_backend_init(
 
         smpl.is_backend = cur_prefix;
         backend_prefix = cur_prefix;
+
+        // llama-moe: behind a small top-k the CPU does the rest of the chain on a handful of candidates in ~1 us; on the GPU top-p, min-p,
+        // temperature and the draw are ~25 kernels per output row. LLAMA_BS_TOPK_CUT=<largest k> (0 = off)
+        static const int cut = getenv("LLAMA_BS_TOPK_CUT") ? atoi(getenv("LLAMA_BS_TOPK_CUT")) : 128;
+        if (const int32_t k = cur_prefix ? llama_sampler_top_k_of(smpl.ptr) : 0; k > 0 && k <= cut) {
+            backend_prefix = false;
+            continue;
+        }
 
         res = res && cur_prefix;
     }
@@ -1528,6 +1538,10 @@ static struct llama_sampler_i llama_sampler_top_k_i = {
     /* .backend_reset     = */ nullptr,
     /* .copy_state        = */ llama_sampler_backend_copy_state<llama_sampler_top_k>,
 };
+
+static int32_t llama_sampler_top_k_of(const struct llama_sampler * smpl) {
+    return smpl->iface == &llama_sampler_top_k_i ? ((const llama_sampler_top_k *) smpl->ctx)->k : 0;
+}
 
 struct llama_sampler * llama_sampler_init_top_k(int32_t k) {
     const bool is_empty = (k <= 0);
@@ -4384,4 +4398,46 @@ void llama_perf_sampler_reset(struct llama_sampler * chain) {
 
     ctx->t_sample_us = 0;
     ctx->n_sample    = 0;
+}
+
+void llama_sampler_graph_inputs_save(struct llama_sampler * smpl, llama_sampler_graph_inputs & out) {
+    const auto fn = smpl->iface->backend_set_input;
+    if (fn == nullptr) {
+        return;
+    }
+    if (fn == llama_sampler_chain_backend_set_input) {
+        for (auto & e : ((llama_sampler_chain *) smpl->ctx)->samplers) {
+            if (!e.is_backend) {
+                break;
+            }
+            llama_sampler_graph_inputs_save(e.ptr, out);
+        }
+    } else if (fn == llama_sampler_dist_backend_set_input) {
+        out.entries.push_back({ smpl, ((llama_sampler_dist *) smpl->ctx)->inp_uniforms });
+    } else if (fn == llama_sampler_penalties_backend_set_input) {
+        auto * s = (llama_sampler_penalties *) smpl->ctx;
+        out.entries.push_back({ smpl, { s->inp_token_ids, s->inp_counts } });
+    } else if (fn == llama_sampler_logit_bias_backend_set_input) {
+        auto * s = (llama_sampler_logit_bias *) smpl->ctx;
+        out.entries.push_back({ smpl, { s->inp_logit_bias, s->inp_logit_idxs } });
+    } else {
+        GGML_ASSERT(fn == llama_sampler_empty_backend_set_input && "a backend sampler with inputs that graph reuse does not know");
+    }
+}
+
+void llama_sampler_graph_inputs_restore(const llama_sampler_graph_inputs & in) {
+    for (const auto & e : in.entries) {
+        const auto fn = e.smpl->iface->backend_set_input;
+        if (fn == llama_sampler_dist_backend_set_input) {
+            ((llama_sampler_dist *) e.smpl->ctx)->inp_uniforms = e.t;
+        } else if (fn == llama_sampler_penalties_backend_set_input) {
+            auto * s = (llama_sampler_penalties *) e.smpl->ctx;
+            s->inp_token_ids = e.t[0];
+            s->inp_counts    = e.t[1];
+        } else {
+            auto * s = (llama_sampler_logit_bias *) e.smpl->ctx;
+            s->inp_logit_bias = e.t[0];
+            s->inp_logit_idxs = e.t[1];
+        }
+    }
 }

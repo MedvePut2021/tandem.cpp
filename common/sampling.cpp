@@ -813,6 +813,22 @@ std::vector<llama_token> common_sampler_sample_and_accept_n_rejection(struct com
             return p_raw(k)*p_norm;
         };
 
+        // LLAMA_SPEC_DUMP=<file>: both distributions at every verified draft (bench/qdump.py)
+        static FILE * dump = getenv("LLAMA_SPEC_DUMP") ? fopen(getenv("LLAMA_SPEC_DUMP"), "w") : nullptr;
+        if (dump) {
+            fprintf(dump, "%zu %d", i, draft[i]);
+            for (const auto & e : q) {
+                fprintf(dump, " %d:%.5g", e.id, e.p);
+            }
+            fprintf(dump, " |");
+            for (size_t k = 0; k < cur_p->size; ++k) {
+                if (p_of(k) > 1e-5f) {
+                    fprintf(dump, " %d:%.5g", cur_p->data[k].id, p_of(k));
+                }
+            }
+            fprintf(dump, "\n");
+        }
+
         // q_x is never 0 for a token the draft produced, but guard the divide
         const float q_x = prob_of(q.data(), q.size(), draft[i]);
 

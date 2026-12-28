@@ -677,6 +677,15 @@ static tandem_plan make_plan(const tandem_args & a) {
             p.setenv_if_unset("LLAMA_SRV_KEEP_SAMPLER", "1", "requests with the same sampling settings keep the prepared graphs");
             p.setenv_if_unset("LLAMA_KV_N_PAD", "2048", "a growing chat changes the graphs every 2048 tokens instead of 256");
             p.setenv_if_unset("LLAMA_MOE_POOL_MIN_TOK", "6", "the draft layer's cache holds a catch-up batch's experts");
+        } else if (!(vd && atoi(vd) == 0) && qwen4 && !small && !own_mtp && vram > 8.5 && n_gpu == 1 && gpu_cc >= 700 && !a.has({"--spec-draft-n-max"})) {
+            // the same above 8 GB, TANDEM_VAR_DRAFT=0: off. W1 n=20, 3 fixed drafts -> this, greedy: 5090 590 -> 626 tok/s, 5070 Ti 304 -> 318, 5060 Ti
+            // 190 -> 202; sampled (T 1.0, n=40-50): 586 -> 580, 310 -> 305. Thresholds 0.45 / 0.60 greedy: 5090 614 / 589, 5070 Ti 319 / 305,
+            // 5060 Ti 197 / 188 (2026-12-26)
+            p.flag({"--spec-draft-n-max", "4"}, "up to 4 drafts, fewer when the head is unsure:");
+            p.setenv_if_unset("LLAMA_MTP_CUM", "0.30", "draft on while the chance that all drafts hold is at least 30%");
+            p.setenv_if_unset("LLAMA_MOE_DRAFT_CUT", "0", "(no fixed cut of the draft count)");
+            p.setenv_if_unset("LLAMA_SRV_KEEP_SAMPLER", "1", "requests with the same sampling settings keep the prepared graphs");
+            p.setenv_if_unset("LLAMA_KV_N_PAD", "2048", "a growing chat changes the graphs every 2048 tokens instead of 256");
         } else if (!a.has({"--spec-draft-n-max"})) {
             if (qwen4) {
                 p.flag({"--spec-draft-n-max", "3"}, "3 drafts");

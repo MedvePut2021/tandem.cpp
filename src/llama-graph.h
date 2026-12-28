@@ -4,6 +4,7 @@
 #include "llama-batch.h"
 #include "llama-hparams.h"
 #include "llama-adapter.h"
+#include "llama-sampler.h"
 
 #include <cstdint>
 #include <cstdlib>
@@ -864,6 +865,9 @@ public:
     bool can_reuse(const llm_graph_params & params) override;
 
     std::map<llama_seq_id, llama_sampler *> samplers;
+
+    // the input tensors the samplers made for this graph: put back before they are set, the samplers may have built other graphs since
+    std::map<llama_seq_id, llama_sampler_graph_inputs> inputs;
 };
 
 //
