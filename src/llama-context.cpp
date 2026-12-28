@@ -421,7 +421,7 @@ llama_context::llama_context(
         static const std::map<std::string, bool> user_set = [] {
             std::map<std::string, bool> m;
             for (const char * k : { "LLAMA_MOE_STREAM", "LLAMA_MOE_STREAM_READ", "LLAMA_MOE_STREAM_BUFS", "LLAMA_MOE_LEND_KEEP",
-                    "LLAMA_MOE_STREAM_MIN", "LLAMA_LM_CARRY_VRAM_MIB", "LLAMA_LM_ASYNC_CARRY",
+                    "LLAMA_MOE_STREAM_MIN", "LLAMA_MOE_STREAM_USED", "LLAMA_LM_CARRY_VRAM_MIB", "LLAMA_LM_ASYNC_CARRY",
                     "LLAMA_LM_CARRY_F16", "LLAMA_LM_INPUT_CACHE_MIB" }) {
                 m[k] = getenv(k) != nullptr;
             }
@@ -486,6 +486,9 @@ llama_context::llama_context(
                 // streaming a layer for 600-1000 tokens is slower than copying the experts they use (5070 Ti: 0.84 vs 0.66 s); ubatches of
                 // 1024 and below are streamed only with a lower threshold
                 set("LLAMA_MOE_STREAM_MIN", ub <= 1024 ? "512" : "1024");
+                // prompts of one batch of 513 to 2048 tokens: only the experts they use, copied ahead (stream_used_on), 2026-12-28: ~950 tokens
+                // 0.61 -> 0.36 s on the 5070 Ti, 1.48 -> 0.59 s on the 5060 Ti at PCIe 4.0 x4; fewer slots lent, so decode after them is faster too
+                set("LLAMA_MOE_STREAM_USED", "2048");
                 cparams.n_ubatch = std::min<uint32_t>(cparams.n_ubatch, ub);
                 cparams.n_batch  = cparams.n_ctx;
                 LLAMA_LOG_INFO("%s: layer-major prompts (host-to-device link %.1f GB/s): batch %u, ubatch %u (LLAMA_LAYER_MAJOR=0: off)\n",
@@ -540,7 +543,10 @@ llama_context::llama_context(
         }
         const size_t ram    = llama_moe_ram_limit();
         const size_t margin = ((size_t) 2 << 30) + ram/16;
-        const bool fire = gpus_z.size() == 1 && host > 0 && (zs_user > 0 || (nvidia && host > free && host + margin <= ram && !llama_moe_mapped_tight(model, host)));
+        // the KV cache, the compute buffers and the margin take ~2.7 GiB of the free VRAM: 24 GB cards hold 18-19 of Qwen4 UD-Q4_K_XL's 19.9 GiB. 3090 Ti,
+        // 2026-12-28, 20.7 GiB free: ms per round with drafts conversation -7%, code -2%, JSON -1%, prose 0; without drafts +2%
+        const size_t used = (size_t) 3 << 30;
+        const bool fire = gpus_z.size() == 1 && host > 0 && (zs_user > 0 || (nvidia && host + used > free && host + margin <= ram && !llama_moe_mapped_tight(model, host)));
         // refreshed for each context: a later one that does not meet the rule gets the plain path back
         for (const auto & kv : zs_set) {
 #if defined(_WIN32)
@@ -1090,7 +1096,7 @@ llama_context::llama_context(
                         // 1 (layer-major prompts on small cards): one buffer, each layer's upload waits for the previous layer's
                         // compute (every ubatch of it), the experts are uploaded once per prompt anyway
                         st.n_sbuf = stream_bytes > 0 && sb ? std::max(1, std::min(4, atoi(sb))) : 2;
-                        for (int i = 0; i < st.n_sbuf && ok; ++i) {
+                        for (int i = 0; i < std::max(2, st.n_sbuf) && ok; ++i) {   // stream_copy_used takes two in any case
                             st.ovl_rec[i] = ggml_backend_event_new(gdev);
                             st.ovl_up[i]  = ggml_backend_event_new(gdev);
                             ok = st.ovl_rec[i] && st.ovl_up[i];
@@ -1492,9 +1498,19 @@ static void lc_od_dbg_free(const char * what, const llama_context * ctx, int ctx
     }
 }
 
+// LLAMA_MOE_STREAM_USED, see stream_used_on
+int64_t llama_context::stream_used_max() {
+    const char * v = getenv("LLAMA_MOE_STREAM_USED");   // set by the constructor for Qwen4: not cached
+    return v ? atoll(v) : 0;
+}
+
 void llama_context::moe_flex_step(uint32_t n_tokens) {
     if (!mc || flex_ub == 0) {
         return;
+    }
+    if (reserve_ub == 0 && lend_ub > 0 && n_tokens > lend_ub) {
+        // the last prompt batch borrowed less than this one needs
+        moe_prompt_done();
     }
     if ((n_tokens > flex_ub && reserve_ub > 0) || (n_tokens <= flex_ub && reserve_ub == 0)) {
         lc_od_dbg_free(n_tokens > flex_ub ? "flex release<" : "flex restore<", this, (int) cparams.ctx_type, n_tokens);
@@ -1502,7 +1518,25 @@ void llama_context::moe_flex_step(uint32_t n_tokens) {
     if (n_tokens > flex_ub && reserve_ub > 0) {
         // a prompt batch: the lent slots' VRAM goes to the full ubatch's compute buffers (reserved by the next sched_reserve)
         synchronize();
-        mc->flex_release();
+        // a prompt of one batch that stages the experts it uses borrows what a batch of its size needs: the full amount also
+        // covers the largest ubatch and the layer-major carries, and evicts experts this prompt then uploads (16 GB card, 952
+        // tokens: 4.1 GB lent, 1500 experts evicted)
+        lend_ub = 0;
+        size_t want = 0;
+        if (moe_chunks && stream_base_tokens >= 0) {
+            moe_chunks->used_now   = false;
+            moe_chunks->max_tokens = stream_base_tokens;
+        }
+        if (n_tokens <= cparams.n_ubatch && stream_used_max() >= n_tokens && stream_bytes > 0 && copy_experts.n_sbuf <= 2) {
+            lend_ub = std::min<uint32_t>(GGML_PAD(n_tokens, 256), cparams.n_ubatch);
+            want = (size_t) ((double) flex_growth*(lend_ub - flex_ub)/std::max<uint32_t>(1, cparams.n_ubatch - flex_ub)) +
+                2*stream_bytes + std::max<size_t>((size_t) 256 << 20, ((size_t) 512 << 20)*lend_ub/2048);
+            if (mc->flex_lendable() < want) {
+                lend_ub = 0;   // two staging buffers do not fit: as before
+                want = 0;
+            }
+        }
+        mc->flex_release(want);
         reserve_ub = 0;
         sched_need_reserve = true;
     } else if (n_tokens <= flex_ub && reserve_ub == 0) {
@@ -1516,6 +1550,12 @@ void llama_context::moe_flex_step(uint32_t n_tokens) {
             LLAMA_LOG_INFO("%s: MoE prompt copies: %zu expert ranges overlapped with the compute so far; host %.0f ms in the callback (ids %.0f, issuing copies %.0f); %zu layers streamed (%.1f GB)\n",
                 __func__, copy_experts.n_ovl, copy_experts.ovl_t_cb/1000.0, copy_experts.ovl_t_ids/1000.0, copy_experts.ovl_t_copy/1000.0,
                 copy_experts.n_stream, copy_experts.stream_bytes/1e9);
+            if (copy_experts.u_n_layers > 0) {
+                const auto & st = copy_experts;
+                LLAMA_LOG_INFO("%s: MoE prompt layers with only the used experts staged: %zu; host experts used %zu, of these copied ahead %zu (%zu copied ahead in all), after the routing %zu, still on the way at the routing in %zu layers; "
+                    "host per layer: %.0f us waiting for the routing, %.0f us planning and issuing\n", __func__, st.u_n_layers, st.u_n_used, st.u_n_ahead_hit, st.u_n_ahead, st.u_n_late, st.u_n_busy,
+                    st.u_t_sync/st.u_n_layers, st.u_t_plan/st.u_n_layers);
+            }
             if (copy_experts.s_read) {
                 LLAMA_LOG_INFO("%s: MoE layer streaming: %.0f ms reading missing experts from the SSD (worker, one layer ahead); %.2f GB the arena could not place, through the bounce ring in %.0f ms\n",
                     __func__, copy_experts.s_read_us/1000.0, copy_experts.bnc_bytes/1e9, copy_experts.bnc_us/1000.0);
@@ -1584,7 +1624,7 @@ void llama_context::sched_reserve() {
     const int64_t t_start_us = ggml_time_us();
 
     const uint32_t n_seqs = cparams.n_seq_max;
-    const uint32_t n_tokens = std::min(cparams.n_ctx, reserve_ub > 0 ? std::min(reserve_ub, cparams.n_ubatch) : cparams.n_ubatch);
+    const uint32_t n_tokens = std::min(cparams.n_ctx, reserve_ub > 0 ? std::min(reserve_ub, cparams.n_ubatch) : lend_ub > 0 ? std::min(lend_ub, cparams.n_ubatch) : cparams.n_ubatch);
 
     const size_t max_nodes = this->graph_max_nodes();
 
@@ -1640,8 +1680,9 @@ void llama_context::sched_reserve() {
     // =2: no graph at all, the first graph that runs sizes the buffers (ggml-alloc reallocates on demand). The three builds of
     // a 8192-token Qwen3.8 graph took ~135 ms per prompt on pcbox1
     static const int reserve_fast = getenv("LLAMA_RESERVE_FAST") ? atoi(getenv("LLAMA_RESERVE_FAST")) : 0;
-    if (reserve_fast >= 2 && sched_reserved_once && !model.no_alloc()) {
-        LLAMA_LOG_INFO("%s: reserve skipped (LLAMA_RESERVE_FAST=2), took %.2f ms\n", __func__, (ggml_time_us() - t_start_us)/1000.0);
+    // a lend for one prompt batch (moe_flex_step): that batch's graph sizes the buffers, nothing else runs in them
+    if ((reserve_fast >= 2 || (reserve_ub == 0 && lend_ub > 0)) && sched_reserved_once && !model.no_alloc()) {
+        LLAMA_LOG_INFO("%s: reserve skipped, took %.2f ms\n", __func__, (ggml_time_us() - t_start_us)/1000.0);
         return;
     }
     if (reserve_fast >= 1 && sched_reserved_once && !model.no_alloc()) {
@@ -1970,7 +2011,7 @@ bool llama_context::memory_update(bool optimize) {
         const uint32_t n_seqs = cparams.n_seq_max;
         // llama-moe: the size sched_reserve uses (MoE cache slot lending: the small reserve between prompts); the full ubatch
         // here grew the small-phase buffers over the lent slots (a KV shift / copy during decode; found by review, 2026-12-06)
-        const uint32_t n_tokens = std::min(cparams.n_ctx, reserve_ub > 0 ? std::min(reserve_ub, cparams.n_ubatch) : cparams.n_ubatch);
+        const uint32_t n_tokens = std::min(cparams.n_ctx, reserve_ub > 0 ? std::min(reserve_ub, cparams.n_ubatch) : lend_ub > 0 ? std::min(lend_ub, cparams.n_ubatch) : cparams.n_ubatch);
 
         const uint32_t n_outputs_max = std::min(n_tokens, cparams.n_outputs_max);
 
@@ -2802,6 +2843,15 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
     // is rebuilt (which may reuse the outputs' memory)
     if (mc) {
         mc->fetch_begin(ubatch.n_tokens);
+    }
+
+    // the batches that stage only the experts they use have their own streaming threshold; the graph and the copy callbacks read both
+    if (moe_chunks && stream_bytes > 0) {
+        if (stream_base_tokens < 0) {
+            stream_base_tokens = moe_chunks->max_tokens;
+        }
+        moe_chunks->used_now   = stream_used_on(ubatch.n_tokens);
+        moe_chunks->max_tokens = moe_chunks->used_now ? std::min<int64_t>(stream_base_tokens, ubatch.n_tokens - 1) : stream_base_tokens;
     }
 
     // the MoE cache's hybrid gate may have switched its CPU path on or off: the graph changes
@@ -3946,7 +3996,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
                 cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT && n_tokens_all > cparams.n_ubatch) {
             const uint32_t n_ub = (n_tokens_all + cparams.n_ubatch - 1)/cparams.n_ubatch;
             const uint32_t even = (n_tokens_all + n_ub - 1)/n_ub;
-            const uint32_t thr  = moe_chunks ? (uint32_t) std::max<int64_t>(0, moe_chunks->max_tokens) : 0;
+            const uint32_t thr  = moe_chunks ? (uint32_t) std::max<int64_t>(0, stream_base_tokens >= 0 ? stream_base_tokens : moe_chunks->max_tokens) : 0;
             if (even > thr) {
                 n_ub_split = even;
             }
@@ -5043,7 +5093,7 @@ void llama_context::moe_replay_regs(llm_graph_result * res) {
             continue;
         }
         if (r.ids != nullptr) {
-            mc->set_prefill_layer(r.il, r.x, r.w, r.ids, (llama_moe_cache::act_type) r.act, r.limit);
+            mc->set_prefill_layer(r.il, r.x, r.w, r.ids, (llama_moe_cache::act_type) r.act, r.limit, r.la);
         } else {
             mc->set_hybrid_layer(r.il, r.x, r.w, (llama_moe_cache::act_type) r.act, r.limit);
             mc->set_lookahead_layer(r.il, r.la);
@@ -5067,7 +5117,7 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
         return false;
     }
     const ggml_tensor * node = ggml_graph_node(graph, 0);
-    if (dst->buffer != nullptr && st.ovl_size > 0 && std::find(st.ovl_buf, st.ovl_buf + st.n_sbuf, dst->buffer) != st.ovl_buf + st.n_sbuf) {
+    if (dst->buffer != nullptr && st.ovl_size > 0 && std::find(st.ovl_buf, st.ovl_buf + 4, dst->buffer) != st.ovl_buf + 4) {
         // a placed copy (sched_placed_experts): any node of the split
         const auto it = lctx->stream_map.find(src);
         GGML_ASSERT(it != lctx->stream_map.end() && !lctx->mc->flex_in() && "MoE layer streaming: a placed weight outside a streamed batch");
@@ -5091,6 +5141,9 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
         if (it != lctx->stream_map.end() && nt > lctx->moe_chunks->max_tokens) {
             static const bool tail_on = getenv("LLAMA_MOE_REFILL_TAIL") && atoi(getenv("LLAMA_MOE_REFILL_TAIL")) != 0;
             const ggml_tensor * ids = node->src[2];
+            if (lctx->moe_chunks->used_now) {
+                return lctx->stream_copy_used(backend, it->second.first, it->second.second, dst, ids, src);
+            }
             if (tail_on && lctx->lm_tail_ub >= 0 && ids != nullptr && ids->type == GGML_TYPE_I32) {
                 // the layer's ids are computed (they precede this split): read them for the refill after the prompt
                 int64_t e0 = 0;
@@ -5601,14 +5654,14 @@ void llama_context::stream_bounce(size_t n_jobs, const std::function<void(size_t
 // layer streaming: the staging buffers, allocated in the lent memory at a prompt's first use
 void llama_context::stream_staging(ggml_backend_t backend, ggml_backend_buffer_type_t buft) {
     auto & st = copy_experts;
-    if (st.ovl_size < stream_bytes) {
+    if (st.ovl_size < stream_bytes || (moe_chunks->used_now && st.ovl_buf[1] == nullptr)) {
         if (st.s_thread.joinable()) {
             st.s_wait_all();
         }
         ggml_backend_synchronize(backend);
         ggml_backend_synchronize(st.ovl_be);
         st.ovl_free();
-        for (int i = 0; i < st.n_sbuf; ++i) {
+        for (int i = 0; i < (moe_chunks->used_now ? 2 : st.n_sbuf); ++i) {
             auto & b = st.ovl_buf[i];
             b = ggml_backend_buft_alloc_buffer(buft, stream_bytes);
             GGML_ASSERT(b != nullptr && "MoE layer streaming: staging buffer");
@@ -5645,23 +5698,22 @@ bool llama_context::sched_placed_experts(const ggml_tensor * node, const ggml_te
     }
     lctx->stream_staging(be, ggml_backend_get_default_buffer_type(be));
     *group  = it->second.first;
-    *buffer = st.ovl_buf[it->second.first % st.n_sbuf];
+    *buffer = st.ovl_buf[it->second.first % (lctx->moe_chunks->used_now ? 2 : st.n_sbuf)];
     *data   = (char *) ggml_backend_buffer_get_base(*buffer) + it->second.second;
     return true;
 }
 
-// layer streaming, the copy callback for a whole host expert tensor of stream layer li: at the layer's first tensor, the copy
-// stream uploads the next layer into the other staging buffer after the compute queued so far (this layer's attention; the
-// layer two back, the buffer's previous user, is done by then), and the compute stream waits for this layer's upload (issued
-// one layer ago, or now for the graph's first layer). The tensor's copy points into the staging buffer. No host wait.
-bool llama_context::stream_copy(ggml_backend_t backend, int32_t li, size_t off, ggml_tensor * dst) {
+// layer streaming's worker thread, started at its first use
+void llama_context::stream_worker(ggml_backend_t backend) {
     auto & st = copy_experts;
-    const int64_t t_cb0 = ggml_time_us();
-    struct tmr { copy_experts_info & st; int64_t t0; ~tmr() { st.ovl_t_cb += ggml_time_us() - t0; } } tm_{ st, t_cb0 };
-    stream_staging(backend, ggml_backend_buffer_get_type(dst->buffer));
     if (!st.s_thread.joinable()) {
         st.s_work = [this, backend](int32_t l, int b) {
             static const bool tr = getenv("LLAMA_LM_TRACE") && atoi(getenv("LLAMA_LM_TRACE")) != 0;
+            if (l < 0) {
+                // stream_copy_used: the experts guessed for layer -l - 1 (u_ahead; the main thread waits before it changes the list)
+                stream_put_used(backend, -l - 1, b, copy_experts.u_ahead, copy_experts.u_have[b]);
+                return;
+            }
             if (b < 0) {
                 // read-only job (one staging buffer): layer l's missing experts into the arena once buffer -b-1's upload (the
                 // layer before) is done, so the reads overlap that layer's compute; its upload job then finds them there
@@ -5684,6 +5736,234 @@ bool llama_context::stream_copy(ggml_backend_t backend, int32_t li, size_t off, 
         };
         st.s_start();
     }
+}
+
+// LLAMA_MOE_STREAM_USED=N (0: off): batches of 513 (LLAMA_MOE_STREAM_USED_MIN + 1) to N tokens stage only the experts they use, not whole layers.
+// Needs both staging buffers and the experts in RAM; not in layer-major windows (several batches read one staged layer)
+bool llama_context::stream_used_on(int64_t n_tokens) const {
+    const int64_t n_max = stream_used_max();
+    static const int64_t n_min = getenv("LLAMA_MOE_STREAM_USED_MIN") ? atoll(getenv("LLAMA_MOE_STREAM_USED_MIN")) : 512;
+    const auto & st = copy_experts;
+    return n_tokens <= n_max && n_tokens > std::max<int64_t>(n_min, flex_ub) && stream_bytes > 0 && mc && moe_chunks && flex_ub > 0 && !mc->flex_in() &&
+        cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT && st.ovl_be != nullptr && lend_ub > 0 && n_tokens <= lend_ub && !st.s_keep && !st.s_read && !st.s_map && !st.s_file;
+}
+
+// the listed experts of stream layer li into staging buffer b on the copy stream, then the buffer's event (the ones in the expert cache: only
+// the zeros behind them, stream_gather_used copies those); have: the experts that are
+// in the buffer or on their way, the listed ones included
+void llama_context::stream_put_used(ggml_backend_t backend, int32_t li, int b, const std::vector<int32_t> & list, const std::vector<uint8_t> & have) {
+    auto & st = copy_experts;
+    char * base = (char *) ggml_backend_buffer_get_base(st.ovl_buf[b]);
+    const uint8_t * zeros = (const uint8_t *) ggml_backend_buffer_get_base(st.ovl_host);
+    st.b_dst.clear(); st.b_src.clear(); st.b_size.clear();
+    const auto put = [&](void * d, const void * s, size_t n) {
+        st.b_dst.push_back(d); st.b_src.push_back(s); st.b_size.push_back(n);
+    };
+    std::vector<const uint8_t *> src;
+    std::vector<uint8_t> dev;
+    for (const auto & t_off : stream_layers[li].tensors) {
+        const ggml_tensor * t = t_off.first;
+        const size_t  es = t->nb[2];
+        const int64_t ne = t->ne[2];
+        char * d = base + t_off.second;
+        mc->expert_sources(backend, t, src, dev);
+        for (size_t i = 0; i < list.size(); ) {
+            const int32_t e0 = list[i];
+            int32_t e = e0;
+            // list is in expert order: runs that are contiguous at the source go in one copy
+            while (++i < list.size() && list[i] == e + 1 && dev[e + 1] == dev[e] && src[e + 1] == src[e] + es) {
+                e++;
+            }
+            if (!dev[e0]) {
+                put(d + e0*es, src[e0], (size_t) (e + 1 - e0)*es);
+            }
+            if (e + 1 < ne && !have[e + 1]) {
+                // MMQ reads a little past an expert: zeros, not what an earlier layer left there
+                put(d + (e + 1)*es, zeros, std::min<size_t>(es, 512));
+            }
+        }
+    }
+    if (!st.b_dst.empty()) {
+        if (st.copy_batch) {
+            st.copy_batch(st.ovl_be, st.b_dst.size(), st.b_dst.data(), st.b_src.data(), st.b_size.data());
+        } else {
+            for (size_t i = 0; i < st.b_dst.size(); ++i) {
+                st.copy_ptr(st.ovl_be, st.b_dst[i], st.b_src[i], st.b_size[i]);
+            }
+        }
+    }
+    ggml_backend_event_record(st.ovl_up[b], st.ovl_be);
+}
+
+// the listed experts that the expert cache holds, from there into staging buffer b, by a kernel on the compute stream. On the copy stream such
+// copies ran at ~64 GB/s and held back the uploads queued behind them (5070 Ti, 952 tokens: 8.6 GB, 135 ms)
+void llama_context::stream_gather_used(ggml_backend_t backend, int32_t li, int b, const std::vector<int32_t> & list) {
+    auto & st = copy_experts;
+    if (list.empty()) {
+        return;
+    }
+    char * base = (char *) ggml_backend_buffer_get_base(st.ovl_buf[b]);
+    st.g_dst.clear(); st.g_src.clear(); st.g_size.clear();
+    std::vector<const uint8_t *> src;
+    std::vector<uint8_t> dev;
+    for (const auto & t_off : stream_layers[li].tensors) {
+        const ggml_tensor * t = t_off.first;
+        const size_t es = t->nb[2];
+        mc->expert_sources(backend, t, src, dev);
+        for (const int32_t e : list) {
+            GGML_ASSERT(dev[e]);
+            st.g_dst.push_back(base + t_off.second + e*es);
+            st.g_src.push_back(src[e]);
+            st.g_size.push_back(es);
+        }
+    }
+    using gather_t = bool (*)(ggml_backend_t, int, void * const *, const void * const *, const size_t *);
+    static const gather_t gather = [&]() -> gather_t {
+        ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(backend));
+        return (gather_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_gather_copy");
+    }();
+    if (gather == nullptr || !gather(backend, (int) st.g_dst.size(), st.g_dst.data(), st.g_src.data(), st.g_size.data())) {
+        for (size_t i = 0; i < st.g_dst.size(); ++i) {
+            st.copy_ptr(backend, st.g_dst[i], st.g_src[i], st.g_size[i]);
+        }
+    }
+}
+
+// layer streaming, a batch that uses part of a layer's experts: at the layer's first tensor the host reads the layer's routing and the
+// guess of the next layer's (one wait: everything before the experts is done, so the other buffer's layer is too), hands the CPU its share, copies the
+// used experts that were not copied ahead, and lets the worker copy the guessed experts of the next layer while this one computes.
+// A wrong guess costs a copy, never the result. Idea from Basalt (prefill/ahead.cpp)
+bool llama_context::stream_copy_used(ggml_backend_t backend, int32_t li, size_t off, ggml_tensor * dst, const ggml_tensor * ids, const ggml_tensor * w) {
+    auto & st = copy_experts;
+    const int b = li & 1;
+    if (li != st.s_cur) {
+        stream_staging(backend, ggml_backend_buffer_get_type(dst->buffer));
+        stream_worker(backend);
+        if (st.ovl_host == nullptr) {
+            ggml_backend_buffer_type_t hbt = ggml_backend_dev_host_buffer_type(ggml_backend_get_device(backend));
+            st.ovl_host = ggml_backend_buft_alloc_buffer(hbt ? hbt : ggml_backend_cpu_buffer_type(), 4096);
+            GGML_ASSERT(st.ovl_host != nullptr);
+            memset(ggml_backend_buffer_get_base(st.ovl_host), 0, 4096);
+        }
+        const int64_t n_expert = w->ne[2];
+        const int64_t t0 = ggml_time_us();
+        const ggml_tensor * pred = li + 1 < (int32_t) stream_layers.size() ? mc->prefill_pred(w) : nullptr;
+        st.ids_data.resize(ggml_nbytes(ids)/sizeof(int32_t));
+        ggml_backend_tensor_get_async(backend, ids, st.ids_data.data(), 0, ggml_nbytes(ids));
+        if (pred != nullptr) {
+            st.u_pred.resize(ggml_nelements(pred));
+            ggml_backend_tensor_get_async(backend, pred, st.u_pred.data(), 0, ggml_nbytes(pred));
+        }
+        mc->prefill_read(backend, w, false);
+        ggml_backend_synchronize(backend);
+        mc->prefill_read(backend, w, true);   // on a stream of its own: only the CPU's job waits for the expert input
+        st.s_wait_all();   // the copies ahead for this layer are queued, their event recorded
+        const int64_t t1 = ggml_time_us();
+        using done_t = bool (*)(ggml_backend_event_t);
+        static const done_t done = [&]() -> done_t {
+            ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(backend));
+            return (done_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_event_done");
+        }();
+        const bool busy = st.s_have == li && done != nullptr && !done(st.ovl_up[b]);
+        st.u_n_busy += busy;
+
+        if (st.u_layer[b] != li) {
+            st.u_layer[b] = li;
+            st.u_have[b].assign(n_expert, 0);
+        }
+        auto & have = st.u_have[b];
+        st.used.assign(n_expert, false);
+        for (int64_t i1 = 0; i1 < ids->ne[1]; i1++) {
+            for (int64_t i0 = 0; i0 < ids->ne[0]; i0++) {
+                const int32_t id = st.ids_data[i1*ids->nb[1]/sizeof(int32_t) + i0*ids->nb[0]/sizeof(int32_t)];
+                GGML_ASSERT(id >= 0 && id < n_expert);
+                st.used[id] = true;
+            }
+        }
+        std::vector<const uint8_t *> src;
+        std::vector<uint8_t> dev;
+        mc->expert_sources(backend, w, src, dev);
+        for (int64_t e = 0; e < n_expert; ++e) {
+            st.u_n_used      += st.used[e] && !dev[e];
+            st.u_n_ahead_hit += st.used[e] && !dev[e] && have[e];
+        }
+        mc->prefill_plan(backend, w, ids, st.ids_data, st.used, &have, busy);
+        std::vector<int32_t> late, cached;
+        for (int32_t e = 0; e < n_expert; ++e) {
+            if (st.used[e] && !have[e]) {
+                late.push_back(e);
+                if (dev[e]) {
+                    cached.push_back(e);
+                }
+                have[e] = 1;
+                st.u_n_late += !dev[e];
+            }
+        }
+        if (!late.empty() || st.s_have < li) {
+            stream_put_used(backend, li, b, late, have);
+        }
+        ggml_backend_event_wait(backend, st.ovl_up[b]);
+        stream_gather_used(backend, li, b, cached);
+
+        static const bool ahead = !getenv("LLAMA_MOE_AHEAD") || atoi(getenv("LLAMA_MOE_AHEAD")) != 0;
+        static const int  ahead_min = getenv("LLAMA_MOE_AHEAD_MIN") ? atoi(getenv("LLAMA_MOE_AHEAD_MIN")) : 0;   // test switch: only experts with more rows
+        if (pred != nullptr && ahead) {
+            const ggml_tensor * wn = stream_layers[li + 1].tensors[0].first;
+            const int64_t nn = wn->ne[2];
+            st.u_rows.assign(nn, 0);
+            for (const int32_t e : st.u_pred) {
+                if (e >= 0 && e < nn) {
+                    st.u_rows[e]++;
+                }
+            }
+            mc->expert_sources(backend, wn, src, dev);
+            // what the CPU will take is not copied: its share of the missed experts, the ones with the fewest rows
+            double share = 0.0;
+            const int32_t rmax = mc->prefill_max_rows(&share);
+            std::vector<std::pair<int32_t, int32_t>> miss;
+            for (int32_t e = 0; e < nn; ++e) {
+                if (st.u_rows[e] > 0 && !dev[e]) {
+                    miss.push_back({ st.u_rows[e], e });
+                }
+            }
+            std::sort(miss.begin(), miss.end());
+            const size_t n_cpu = rmax > 0 ? (size_t) (share*miss.size()) : 0;
+            for (size_t i = 0; i < n_cpu && miss[i].first <= rmax; ++i) {
+                st.u_rows[miss[i].second] = 0;
+            }
+            const int bn = b ^ 1;
+            st.u_layer[bn] = li + 1;
+            st.u_have[bn].assign(nn, 0);
+            st.u_ahead.clear();
+            for (int32_t e = 0; e < nn; ++e) {
+                if (!dev[e] && st.u_rows[e] > ahead_min) {
+                    st.u_ahead.push_back(e);
+                    st.u_have[bn][e] = 1;
+                    st.u_n_ahead++;
+                }
+            }
+            st.s_push(-(li + 1) - 1, bn);
+            st.s_have = li + 1;
+        }
+        st.s_cur = li;
+        st.u_n_layers++;
+        st.u_t_sync += t1 - t0;
+        st.u_t_plan += ggml_time_us() - t1;
+    }
+    dst->data = (char *) ggml_backend_buffer_get_base(st.ovl_buf[b]) + off;
+    return true;
+}
+
+// layer streaming, the copy callback for a whole host expert tensor of stream layer li: at the layer's first tensor, the copy
+// stream uploads the next layer into the other staging buffer after the compute queued so far (this layer's attention; the
+// layer two back, the buffer's previous user, is done by then), and the compute stream waits for this layer's upload (issued
+// one layer ago, or now for the graph's first layer). The tensor's copy points into the staging buffer. No host wait.
+bool llama_context::stream_copy(ggml_backend_t backend, int32_t li, size_t off, ggml_tensor * dst) {
+    auto & st = copy_experts;
+    const int64_t t_cb0 = ggml_time_us();
+    struct tmr { copy_experts_info & st; int64_t t0; ~tmr() { st.ovl_t_cb += ggml_time_us() - t0; } } tm_{ st, t_cb0 };
+    stream_staging(backend, ggml_backend_buffer_get_type(dst->buffer));
+    stream_worker(backend);
     const int nb = st.n_sbuf;
     if (li != st.s_cur) {
         static const bool tr = getenv("LLAMA_LM_TRACE") && atoi(getenv("LLAMA_LM_TRACE")) != 0;

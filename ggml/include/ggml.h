@@ -2811,6 +2811,14 @@ extern "C" {
         const float         * data,
         uint32_t            * flag);
 
+    // as ggml_host_add, but only the rows r of a (ne[0] elements each, a multiple of 256) with flag[4 + r] != 0 are added (and
+    // read from data); the host writes these words before the backend reaches this node (a backend may read them when it queues it)
+    GGML_API struct ggml_tensor * ggml_host_add_rows(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * a,
+        const float         * data,
+        uint32_t            * flag);
+
     // MoE cache doorbell: hands the selected experts of a layer to a host thread while the graph runs, and returns their slots
     // db is a control block in pinned host memory, see struct ggml_moe_db: the backend writes ids (and x, w if not NULL) into it,
     // sets req = ack + 1 and waits until the host sets ack = req, after it wrote the slots of ids (at ans_off) and the uploads

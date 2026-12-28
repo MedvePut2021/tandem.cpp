@@ -2943,7 +2943,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
     // no prefill share in a layer-streamed batch (more than moe_chunks->max_tokens tokens, LLAMA_MOE_STREAM_MIN below the share's
     // 1024-token limit): the share's CPU part and the staged layer did not combine (2026-12-23: llama-perplexity, 16 GB card,
     // LLAMA_MOE_STREAM_MIN=512 with 1024-token ubatches: PPL nan and 79 s per pass)
-    const bool streamed = moe_chunks && moe_chunks->max_tokens > 0 && n_tokens > moe_chunks->max_tokens;
+    const bool streamed = moe_chunks && moe_chunks->max_tokens > 0 && n_tokens > moe_chunks->max_tokens && !moe_chunks->used_now;
     const bool hyb_pf  = hyb_shape && split == nullptr && !streamed && moe_cache->prefill_enabled(n_tokens) && ggml_is_contiguous(weights);
     if (hyb_dec || hyb_pf) {
         bool rotated = false;
@@ -3072,8 +3072,19 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
     ggml_tensor * pf_out = nullptr;
     if (slots == nullptr && moe_cache && il >= 0 && n_tokens > 8 && !(split && split->ranged)) {
         const bool pf_ok = hyb_pf && hyb_x != nullptr && hyb_w == weights;
-        pf_out = moe_cache->set_prefill_layer(il, pf_ok ? hyb_x : nullptr, hyb_w, selected_experts, hyb_act, hyb_limit);
-        res->moe_hyb_regs.push_back({ il, pf_out ? hyb_x : nullptr, hyb_w, (int) hyb_act, hyb_limit, selected_experts, nullptr });
+        // batches that stage the experts they use: the next layer's router on this layer's expert input guesses the experts it
+        // uses, which are copied ahead while this layer computes (llama_context::stream_used)
+        ggml_tensor * pred = nullptr;
+        ggml_tensor * gn = moe_chunks && moe_chunks->used_now && n_tokens > moe_chunks->max_tokens && split == nullptr &&
+            (gating_op == LLAMA_EXPERT_GATING_FUNC_TYPE_SOFTMAX || gating_op == LLAMA_EXPERT_GATING_FUNC_TYPE_SIGMOID) ? moe_cache->next_router(il) : nullptr;
+        if (gn != nullptr && gn->ne[0] == cur->ne[0]) {
+            ggml_tensor * px = hyb_x ? hyb_x : ggml_is_contiguous(cur) ? cur : ggml_cont(ctx0, cur);
+            pred = ggml_cont(ctx0, ggml_argsort_top_k(ctx0, ggml_mul_mat(ctx0, gn, px), n_expert_used));
+            cb(pred, "ffn_moe_guess", il);
+            ggml_build_forward_expand(gf, pred);
+        }
+        pf_out = moe_cache->set_prefill_layer(il, pf_ok ? hyb_x : nullptr, hyb_w, selected_experts, hyb_act, hyb_limit, pred);
+        res->moe_hyb_regs.push_back({ il, pf_out ? hyb_x : nullptr, hyb_w, (int) hyb_act, hyb_limit, selected_experts, pred });
     }
     if (!hyb_dec) {
         hyb_x = hyb_w = nullptr;

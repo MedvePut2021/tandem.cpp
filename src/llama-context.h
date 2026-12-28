@@ -479,6 +479,15 @@ private:
     void stream_staging(ggml_backend_t backend, ggml_backend_buffer_type_t buft);
     static bool sched_placed_experts(const ggml_tensor * node, const ggml_tensor * src, int64_t * group, ggml_backend_buffer_t * buffer, void ** data, void * user_data);
     void stream_upload(ggml_backend_t backend, int32_t li, int b);
+    // layer streaming with only the experts a batch uses (LLAMA_MOE_STREAM_USED)
+    bool stream_used_on(int64_t n_tokens) const;
+    static int64_t stream_used_max();
+    uint32_t lend_ub = 0;   // while slots are lent (reserve_ub 0): the ubatch the lent VRAM is meant for, 0: n_ubatch
+    void stream_worker(ggml_backend_t backend);
+    bool stream_copy_used(ggml_backend_t backend, int32_t li, size_t off, ggml_tensor * dst, const ggml_tensor * ids, const ggml_tensor * w);
+    void stream_put_used(ggml_backend_t backend, int32_t li, int b, const std::vector<int32_t> & list, const std::vector<uint8_t> & have);
+    void stream_gather_used(ggml_backend_t backend, int32_t li, int b, const std::vector<int32_t> & list);
+    int64_t stream_base_tokens = -1;    // moe_chunks->max_tokens of the batches that stage whole layers
     void moe_flex_step(uint32_t n_tokens);
 
     // whether the reserve graph has a logits tensor, set in sched_reserve()
@@ -562,6 +571,12 @@ private:
         void (*copy_batch)(ggml_backend_t, size_t, void * const *, const void * const *, const size_t *) = nullptr;
         std::vector<void *> b_dst; std::vector<const void *> b_src; std::vector<size_t> b_size;   // streaming: one layer's copies
 
+        // stream_copy_used: the layer in each staging buffer and which of its experts are there; the worker's list for the next layer
+        int32_t              u_layer[2] = { -1, -1 };
+        std::vector<uint8_t> u_have[2];
+        std::vector<int32_t> u_ahead, u_pred, u_rows;
+        size_t u_n_used = 0, u_n_ahead = 0, u_n_ahead_hit = 0, u_n_late = 0, u_n_busy = 0, u_n_layers = 0;   // host experts: copied ahead, of those used, copied after the routing
+        double u_t_plan = 0.0, u_t_sync = 0.0;
         bool s_keep = false;        // layer-major: the staged layers stay valid across graphs (the windows of one prompt)
         // experts the arena could not place: O_DIRECT reads into a pinned two-half bounce ring, then H2D (instead of the
         // mapping's page faults)
@@ -578,6 +593,7 @@ private:
             ovl_k = 0;
             if (!s_keep) {
                 s_cur = s_have = -1;
+                u_layer[0] = u_layer[1] = -1;
             }
         }
         void bnc_free() {

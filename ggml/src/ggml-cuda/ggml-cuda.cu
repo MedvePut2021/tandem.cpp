@@ -3351,6 +3351,22 @@ static __global__ void k_host_add(const float * a, const volatile float * data, 
     }
 }
 
+// see ggml_host_add_rows: a block holds 256 elements of one row; only the marked rows are read over the link
+// the marks are a kernel argument: read from host memory while uploads fill the link they took ~1 ms a layer
+struct host_add_rows_mask { uint32_t bits[64]; };
+static __global__ void k_host_add_rows(const float * a, const volatile float * data, float * dst, const int64_t n, const int row, const host_add_rows_mask mask,
+        uint32_t * stop) {
+    const int64_t i = (int64_t) blockIdx.x*blockDim.x + threadIdx.x;
+    ggml_cuda_pdl_sync();
+    if (i == 0 && stop != nullptr) {
+        *stop = 0; // for the next k_host_add_wait_warm
+    }
+    const int r = (int) (i/row);
+    if (i < n) {
+        dst[i] = (mask.bits[r >> 5] >> (r & 31)) & 1 ? a[i] + data[i] : a[i];
+    }
+}
+
 // doorbell late pass: per control block, the event recorded after its late uploads on the second stream (see ggml_moe_doorbell)
 static std::unordered_map<const void *, cudaEvent_t> & ggml_cuda_moe_db_join() {
     static std::unordered_map<const void *, cudaEvent_t> m;
@@ -3401,6 +3417,16 @@ static void ggml_cuda_op_host_add(ggml_backend_cuda_context & ctx, ggml_tensor *
         k_host_add_wait_warm<<<1 + 4*nsm, 256, 0, stream>>>(flag, w);
     } else {
         k_host_add_wait<<<1, 1, 0, stream>>>(flag);
+    }
+    if (ggml_get_op_params_i32(dst, 4) != 0 && ggml_nrows(dst) <= 64*32) {
+        host_add_rows_mask mask = {};
+        for (int64_t r = 0; r < ggml_nrows(dst); ++r) {
+            mask.bits[r >> 5] |= (uint32_t) (flag[4 + r] != 0) << (r & 31);
+        }
+        ggml_cuda_kernel_launch_own(k_host_add_rows, ggml_cuda_kernel_launch_params(dim3((n + 255)/256), dim3(256), (size_t) 0, stream), (const float *) dst->src[0]->data, data,
+            (float *) dst->data, n, (int) dst->ne[0], mask, stop);
+        CUDA_CHECK(cudaGetLastError());
+        return;
     }
     ggml_cuda_kernel_launch_own(k_host_add, ggml_cuda_kernel_launch_params(dim3((n + 255)/256), dim3(256), (size_t) 0, stream), (const float *) dst->src[0]->data, data, (float *) dst->data, n, stop);
     CUDA_CHECK(cudaGetLastError());
@@ -4302,6 +4328,11 @@ static void ggml_backend_cuda_pool_trim(ggml_backend_t backend) {
 #define cudaMemcpyDefault hipMemcpyDefault
 #endif
 
+// tandem.cpp: whether everything before the event is done, without waiting
+static bool ggml_backend_cuda_event_done(ggml_backend_event_t event) {
+    return cudaEventQuery((cudaEvent_t) event->context) == cudaSuccess;
+}
+
 // tandem.cpp: n bytes from src (device, pinned or pageable host memory: UVA) to device memory dst on the backend's stream
 // (the MoE prompt copies on a second stream, overlapped with the compute of the previous expert range)
 static void ggml_backend_cuda_copy_ptr_async(ggml_backend_t backend, void * dst, const void * src, size_t n) {
@@ -4561,6 +4592,11 @@ static bool ggml_cuda_graph_check_compability(ggml_cgraph * cgraph) {
 
         if (ggml_cuda_is_view_or_noop(node)) {
             continue;
+        }
+
+        // ggml_host_add_rows: the row marks are a kernel argument read at launch, a replayed graph would use the captured batch's
+        if (node->op == GGML_OP_HOST_ADD && ggml_get_op_params_i32(node, 4) != 0) {
+            use_cuda_graph = false;
         }
 
         // [TAG_MUL_MAT_ID_CUDA_GRAPHS]
@@ -7552,6 +7588,9 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     }
     if (strcmp(name, "ggml_backend_cuda_copy_batch_async") == 0) {
         return (void *)ggml_backend_cuda_copy_batch_async;
+    }
+    if (strcmp(name, "ggml_backend_cuda_event_done") == 0) {
+        return (void *)ggml_backend_cuda_event_done;
     }
     if (strcmp(name, "ggml_backend_cuda_copy_ptr_async") == 0) {
         return (void *)ggml_backend_cuda_copy_ptr_async;

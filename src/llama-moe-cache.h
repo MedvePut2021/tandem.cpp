@@ -127,7 +127,7 @@ public:
     bool   stream_mapped_ok() const; // layer streaming from a file mapping the RAM holds (LLAMA_MOE_STREAM_MAPPED)
     uint32_t pool_fit(int64_t n_tokens) const; // the ubatch for n_tokens <= 32: n_tokens, or 8 where some layer's pool cannot hold all they may pick
     size_t flex_lendable() const; // bytes a release would lend now (KV on demand shrinks the pools; whole chunks)
-    void   flex_release();
+    void   flex_release(size_t want = 0);   // want: bytes this prompt batch needs, 0: all that can be lent
     size_t vram_take(size_t bytes);   // LLAMA_KV_ONDEMAND: the KV cache unmapped bytes, grow the pools back within them
     size_t vram_give(size_t bytes);   // LLAMA_KV_ONDEMAND: unmap pool tail slots for the KV cache, returns the bytes freed
     void   flex_restore();
@@ -245,14 +245,27 @@ public:
     // the contiguous expert input and router weights (w the one the expert outputs are multiplied by), ids the selected experts
     // the MUL_MAT_IDs read; x nullptr clears the layer. Returns non-null if the layer takes the share: then the graph must add it
     // with prefill_add
-    ggml_tensor * set_prefill_layer(int32_t il, ggml_tensor * x, ggml_tensor * w, const ggml_tensor * ids, act_type act, float limit) const;
+    // pred [n_expert_used, n_tokens] (I32, contiguous) or nullptr: the experts guessed for layer il + 1 (next_router), see prefill_pred
+    ggml_tensor * set_prefill_layer(int32_t il, ggml_tensor * x, ggml_tensor * w, const ggml_tensor * ids, act_type act, float limit, ggml_tensor * pred = nullptr) const;
+    // the guess the current large-batch graph registered with w's layer, or nullptr
+    const ggml_tensor * prefill_pred(const ggml_tensor * w) const;
 
     // moe_out [n_embd, n_tokens] plus the CPU's experts (the GPU waits for a flag, see ggml_host_add)
     ggml_tensor * prefill_add(ggml_context * ctx, int32_t il, ggml_tensor * moe_out) const;
 
     // large-batch copy callback, once per ubatch and layer after the selected experts were read (ids_data, with ids' strides):
     // takes the CPU's experts out of used and rewrites ids and the router weights on the device; false if the layer has no share
-    bool prefill_plan(ggml_backend_t backend, const ggml_tensor * w, const ggml_tensor * ids, std::vector<int32_t> & ids_data, std::vector<bool> & used);
+    bool prefill_plan(ggml_backend_t backend, const ggml_tensor * w, const ggml_tensor * ids, std::vector<int32_t> & ids_data, std::vector<bool> & used,
+        const std::vector<uint8_t> * staged = nullptr, bool link_busy = false);   // staged: experts already copied to the device, not the CPU's; link_busy: or still on the way
+    // queues the read back of the share's router weights before the caller's sync for the ids
+    // rest: after that sync, the expert input on its own stream (the CPU's job waits for it, the caller does not)
+    void prefill_read(ggml_backend_t backend, const ggml_tensor * w, bool rest);
+    // for batches that stage the experts they use: the most rows an expert of the CPU's share may have (0: no share), and the share
+    int32_t prefill_max_rows(double * share) const;
+    // the router of layer il + 1 to guess its experts from layer il's expert input, nullptr: none
+    ggml_tensor * next_router(int32_t il) const;
+    // each expert of w: its address in the cache's bank (dev[e] = 1) or in host memory
+    void expert_sources(ggml_backend_t backend, const ggml_tensor * w, std::vector<const uint8_t *> & src, std::vector<uint8_t> & dev);
     // the expert ids of a prompt ubatch near the prompt's end (LLAMA_MOE_REFILL_TAIL): what the refill after the prompt loads first
     void prompt_tail(const ggml_tensor * w, const int32_t * ids, int64_t n_used, int64_t n_tok, size_t nb0, size_t nb1, int32_t ub);
     // LLAMA_MOE_ARENA_MIB=auto (store mode): read a prompt layer's used experts the VRAM cache lacks into the arena, then
@@ -275,6 +288,9 @@ public:
     // LLAMA_MOE_STREAM: ubatches of more tokens than this take whole tensors (the layer streaming of llama_context's copy
     // callback), fewer take the ranges; 0: always the ranges
     int64_t max_tokens = 0;
+
+    // the current ubatch stages only the experts it uses (llama_context::stream_used); set before its graph is built
+    bool used_now = false;
 
     llama_moe_chunks(const llama_model & model, const std::vector<ggml_backend_t> & backends, int32_t n, bool any_backend);
 

@@ -6565,6 +6565,17 @@ struct ggml_tensor * ggml_host_add(
     return result;
 }
 
+struct ggml_tensor * ggml_host_add_rows(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * a,
+        const float         * data,
+        uint32_t            * flag) {
+    GGML_ASSERT(a->ne[0] % 256 == 0);
+    struct ggml_tensor * result = ggml_host_add(ctx, a, data, flag);
+    ggml_set_op_params_i32(result, 4, 1);
+    return result;
+}
+
 struct ggml_tensor * ggml_moe_doorbell(
         struct ggml_context * ctx,
         struct ggml_tensor  * ids,
