@@ -10,3 +10,5 @@ int ggml_cuda_hc_mix_fuse(ggml_backend_cuda_context & ctx, ggml_cgraph * cgraph,
 int ggml_cuda_gdn_conv_fuse(ggml_backend_cuda_context & ctx, ggml_cgraph * cgraph, int i);
 int ggml_cuda_gdn_conv2_fuse(ggml_backend_cuda_context & ctx, ggml_cgraph * cgraph, int i);
 int ggml_cuda_gdn_gates_fuse(ggml_backend_cuda_context & ctx, ggml_cgraph * cgraph, int i);
+// the GDN layer between its input matmul and the GDN op (replay graph, up to 8 tokens). -1: node i is left to a later node
+int ggml_cuda_gdn_mid_fuse(ggml_backend_cuda_context & ctx, ggml_cgraph * cgraph, int i);

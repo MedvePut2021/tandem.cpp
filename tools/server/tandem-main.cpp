@@ -601,6 +601,11 @@ static tandem_plan make_plan(const tandem_args & a) {
             p.flag({"--spec-type", type, "-md", head}, why_found + " (found next to the model)");
         }
     };
+    if (qwen4 && gpu_cc >= 700) {
+        // only acts where the GPU waits for the CPU's experts inside the graph (zero-split decode). 5070 Ti / 5060 Ti held to 8 GB +4.4% / +4.1%,
+        // 5060 Ti at 6 GB +3.9%, 5070 Ti 16 GB neutral (2026-12-25)
+        p.setenv_if_unset("GGML_CUDA_L2_WARM", "-1", "the GPU loads the next layer's weights into its cache while it waits for the CPU");
+    }
     if (kind == DRAFT_MTP && !spec_given) {
         // the launcher's own placement, also when the user spelled it out
         const bool cache_auto = !placed || (a.value({"--moe-cache-mib"}) == "auto" && !a.has({"-ncmoe", "--n-cpu-moe"}) && !ot_places_experts(a));

@@ -53,13 +53,13 @@ static __device__ __forceinline__ float4 hcf_i8x4(uint32_t v) {
 template <int NT, int RPB, bool Q8>
 static __global__ void __launch_bounds__(HCF_A_THREADS) hc_mix_a(
         const hcf_post pp,
-        float * __restrict__ x,                // [n_embd, hc, NT] residual (written by block 0 when a post is folded)
-        const float * __restrict__ w_norm,     // [n_embd*hc]
-        const void * __restrict__ w_dn,        // [D, R] row-major: row r at r*D (BF16, or Q8_0 blocks)
-        const void * __restrict__ w_inj,       // [D, n_inj] or null: rows R.. R+n_inj-1
-        float * __restrict__ rs_out,           // [NT][HC] norm scale per token and stream
-        float * __restrict__ lo_out,           // [R, NT] silu(down)
-        float * __restrict__ inj_out,          // [n_inj, NT] inject (no activation)
+        float * x,                // [n_embd, hc, NT] residual (written by block 0 when a post is folded)
+        const float * w_norm,     // [n_embd*hc]
+        const void * w_dn,        // [D, R] row-major: row r at r*D (BF16, or Q8_0 blocks)
+        const void * w_inj,       // [D, n_inj] or null: rows R.. R+n_inj-1
+        float * rs_out,           // [NT][HC] norm scale per token and stream
+        float * lo_out,           // [R, NT] silu(down)
+        float * inj_out,          // [n_inj, NT] inject (no activation)
         const int n_embd, const int R, const int n_rows, const float eps,
         const int64_t sx_t, const int64_t slo_t, const int64_t sinj_t, const float dscale) {
     constexpr int TPS = HCF_A_THREADS/HCF_HC;   // threads per stream
@@ -80,6 +80,8 @@ static __global__ void __launch_bounds__(HCF_A_THREADS) hc_mix_a(
         const int r = r0 + j;
         w_row[j] = r < R ? (const char *) w_dn + r*rsb : (r < n_rows ? (const char *) w_inj + (r - R)*rsb : nullptr);
     }
+
+    ggml_cuda_pdl_sync();
 
     float ss[NT], p[RPB][NT];
 #pragma unroll
@@ -204,18 +206,19 @@ static __global__ void __launch_bounds__(HCF_A_THREADS) hc_mix_a(
 
 template <int NT, bool Q8>
 static __global__ void hc_mix_b(
-        const float * __restrict__ x,          // [D, NT] residual
-        const float * __restrict__ w_norm,     // [D]
-        const float * __restrict__ rs,         // [NT][HC] norm scales from A
-        const float * __restrict__ lo,         // [R, NT]
-        const void * __restrict__ w_up,        // [R, D] row-major: row d at d*R (BF16, or Q8_0 blocks)
-        float * __restrict__ xn,               // [D, NT] normed input (hc_norm), written here
-        float * __restrict__ mixed,            // [n_embd, NT]
-        const float * __restrict__ inj_src,    // inject from A's scratch, copied to inj_dst (or null)
-        float * __restrict__ inj_dst, const int n_inj_vals,
+        const float * x,          // [D, NT] residual
+        const float * w_norm,     // [D]
+        const float * rs,         // [NT][HC] norm scales from A
+        const float * lo,         // [R, NT]
+        const void * w_up,        // [R, D] row-major: row d at d*R (BF16, or Q8_0 blocks)
+        float * xn,               // [D, NT] normed input (hc_norm), written here
+        float * mixed,            // [n_embd, NT]
+        const float * inj_src,    // inject from A's scratch, copied to inj_dst (or null)
+        float * inj_dst, const int n_inj_vals,
         const int n_embd, const int R, const float scale,
         const int64_t sx_t, const int64_t sxn_t, const int64_t slo_t, const int64_t smx_t) {
     extern __shared__ float s_lo[]; // [NT][R]
+    ggml_cuda_pdl_sync();
     for (int i = threadIdx.x; i < R*NT; i += blockDim.x) {
         s_lo[i] = lo[(i % R) + (i / R)*slo_t];
     }
@@ -309,16 +312,33 @@ static bool hcf_overlap(const ggml_tensor * a, const ggml_tensor * b) {
 }
 
 // does any node after `after` read tensor t (or a view of it)
-static bool hcf_read_after(const ggml_cgraph * cgraph, int after, const ggml_tensor * t) {
-    for (int k = after + 1; k < cgraph->n_nodes; ++k) {
-        const ggml_tensor * nk = cgraph->nodes[k];
-        for (int s = 0; s < GGML_MAX_SRC && nk->src[s]; ++s) {
-            if (hcf_base(nk->src[s]) == t) {
-                return true;
+bool ggml_backend_cuda_context::read_after(const ggml_cgraph * cgraph, int after, const ggml_tensor * t) {
+    auto & ix = last_reader;
+    const auto at = [&](const ggml_tensor * p) {
+        size_t h = (size_t) (((uint64_t) (uintptr_t) p >> 4)*0x9E3779B97F4A7C15ull >> 20) & (ix.slots.size() - 1);
+        while (ix.slots[h].first != nullptr && ix.slots[h].first != p) { h = (h + 1) & (ix.slots.size() - 1); }
+        return h;
+    };
+    if (ix.epoch != q8_cache_epoch || ix.graph != cgraph) {
+        size_t n_src = 0;
+        for (int k = 0; k < cgraph->n_nodes; ++k) {
+            for (int s = 0; s < GGML_MAX_SRC; ++s) { n_src += cgraph->nodes[k]->src[s] != nullptr; }
+        }
+        size_t n = 1024;
+        while (n < 2*n_src) { n *= 2; }
+        ix.slots.assign(n, { nullptr, -1 });
+        for (int k = 0; k < cgraph->n_nodes; ++k) {
+            for (int s = 0; s < GGML_MAX_SRC; ++s) {
+                if (cgraph->nodes[k]->src[s]) {
+                    const ggml_tensor * b = hcf_base(cgraph->nodes[k]->src[s]);
+                    ix.slots[at(b)] = { b, k };
+                }
             }
         }
+        ix.epoch = q8_cache_epoch;
+        ix.graph = cgraph;
     }
-    return false;
+    return ix.slots[at(t)].second > after;   // an empty slot holds -1
 }
 
 static int hc_mix_fuse_at(ggml_backend_cuda_context & ctx, ggml_cgraph * cgraph, int i, const ggml_tensor * post);
@@ -402,7 +422,7 @@ static int hc_mix_fuse_at(ggml_backend_cuda_context & ctx, ggml_cgraph * cgraph,
     if (ggml_get_op_params_i32(pre, 1) == 0) return 0; // gated only
     if (pre->src[0]->data != mul->data || pre->src[1]->data != up->data || !ggml_is_contiguous(pre)) return 0;
     // written: mul (hc_norm), act (lo), pre (hc_mixed). Not written: rn, dn, up, which must have no reader past the run
-    if (hcf_read_after(cgraph, idx[5], rn) || hcf_read_after(cgraph, idx[5], dn) || hcf_read_after(cgraph, idx[5], up)) return 0;
+    if (ctx.read_after(cgraph, idx[5], rn) || ctx.read_after(cgraph, idx[5], dn) || ctx.read_after(cgraph, idx[5], up)) return 0;
     // A reads x and writes lo; B reads x and lo while it writes mul and pre (each B warp reads only the x it normalizes)
     if (hcf_overlap(pre, mul) || hcf_overlap(pre, x) || hcf_overlap(mul, x) || hcf_overlap(act, x) || hcf_overlap(act, mul)) return 0;
     if (sc) {
@@ -481,7 +501,7 @@ static int hc_mix_fuse_at(ggml_backend_cuda_context & ctx, ggml_cgraph * cgraph,
         pp.sig = ggml_get_op_params_i32(post, 0); pp.p_in = ggml_get_op_params_f32(post, 1); pp.p_out = ggml_get_op_params_f32(post, 2);
     }
     // lo in scratch: act is then never written, so nothing past the run may read it
-    if (lo_scratch && hcf_read_after(cgraph, idx[5], act)) {
+    if (lo_scratch && ctx.read_after(cgraph, idx[5], act)) {
         return 0;
     }
 
@@ -517,7 +537,7 @@ static int hc_mix_fuse_at(ggml_backend_cuda_context & ctx, ggml_cgraph * cgraph,
     }
     const size_t shb = R*nt*sizeof(float);
 #define HCF_LAUNCH_A(NT, RPB, Q) \
-    hc_mix_a<NT, RPB, Q><<<ga, HCF_A_THREADS, 0, st>>>(pp, (float *) x->data, (const float *) mul->src[1]->data, \
+    ggml_cuda_kernel_launch_own(hc_mix_a<NT, RPB, Q>, ggml_cuda_kernel_launch_params(ga, dim3(HCF_A_THREADS), (size_t) 0, st), pp, (float *) x->data, (const float *) mul->src[1]->data, \
         wd->data, wi_d, rs_tmp.get(), lo_d, inj_d, (int) n_embd, (int) R, n_rows_a, eps, sx_t, slo_t, sinj_t, dscale)
 #define HCF_LAUNCH_Q(NT, Q) \
     switch (rpb) { \
@@ -525,7 +545,7 @@ static int hc_mix_fuse_at(ggml_backend_cuda_context & ctx, ggml_cgraph * cgraph,
         case 8:  HCF_LAUNCH_A(NT, 8, Q); break; \
         default: HCF_LAUNCH_A(NT, 2, Q); break; \
     } \
-    hc_mix_b<NT, Q><<<gb, HCF_B_E*32, shb, st>>>((const float *) x->data, (const float *) mul->src[1]->data, rs_tmp.get(), \
+    ggml_cuda_kernel_launch_own(hc_mix_b<NT, Q>, ggml_cuda_kernel_launch_params(gb, dim3(HCF_B_E*32), shb, st), (const float *) x->data, (const float *) mul->src[1]->data, rs_tmp.get(), \
         (const float *) lo_d, wu->data, (float *) mul->data, (float *) pre->data, \
         inj_scratch ? inj_d : nullptr, inj ? (float *) inj->data : nullptr, inj ? (int) (n_inj*nt) : 0, \
         (int) n_embd, (int) R, scale, sx_t, sxn_t, slo_t, smx_t)
@@ -681,8 +701,8 @@ int ggml_cuda_gdn_conv_fuse(ggml_backend_cuda_context & ctx, ggml_cgraph * cgrap
     const int q_heads = (int) qv->ne[1], k_heads = (int) kv->ne[1];
     if (qoff != 0 || koff != (size_t) q_heads*HD*sizeof(float) || (int64_t) (q_heads + k_heads)*HD > C) GCF_FAIL();
     // written: the tails, silu, the two scales; not written: cat, conv, the two norms (no reader past the run)
-    if (hcf_read_after(cgraph, last, cat) || hcf_read_after(cgraph, last, conv) || hcf_read_after(cgraph, last, rn[0]) ||
-            hcf_read_after(cgraph, last, rn[1])) GCF_FAIL();
+    if (ctx.read_after(cgraph, last, cat) || ctx.read_after(cgraph, last, conv) || ctx.read_after(cgraph, last, rn[0]) ||
+            ctx.read_after(cgraph, last, rn[1])) GCF_FAIL();
     const bool stage_in = hcf_overlap(silu, st) || hcf_overlap(silu, xt) || hcf_overlap(sc[0], st) || hcf_overlap(sc[1], st) ||
             hcf_overlap(sc[0], xt) || hcf_overlap(sc[1], xt);
     for (int t = 0; t < tails.n; ++t) {
@@ -717,13 +737,14 @@ int ggml_cuda_gdn_conv_fuse(ggml_backend_cuda_context & ctx, ggml_cgraph * cgrap
 // n new tokens; built and stored into the state earlier in the graph). One block per (head, token); the conv sum, SiLU and
 // norm arithmetic as ssm_conv_f32 and gdn_conv_fused above. GGML_CUDA_GDN_CONV2_FUSE=0 turns it off.
 template <int HD>
-static __global__ void __launch_bounds__(HD) gdn_conv_cat_fused(const float * __restrict__ cat, const int cs, const int cc,
-        const float * __restrict__ w, const int ws, float * __restrict__ y, const int ys,
-        float * __restrict__ qo, const int qs, float * __restrict__ ko, const int ks,
+static __global__ void __launch_bounds__(HD) gdn_conv_cat_fused(const float * cat, const int cs, const int cc,
+        const float * w, const int ws, float * y, const int ys,
+        float * qo, const int qs, float * ko, const int ks,
         const int q_heads, const int k_heads, const float eps_q, const float eps_k,
         const float sq, const float bq, const float sk, const float bk) {
     const int head = blockIdx.x, t = blockIdx.y, tid = threadIdx.x, c = head*HD + tid;
     float x[GCF_DCONV], wr[GCF_DCONV];
+    ggml_cuda_pdl_sync();
 #pragma unroll
     for (int j = 0; j < GCF_DCONV; ++j) { wr[j] = w[c*ws + j]; x[j] = cat[(t + j)*cs + c*cc]; }
     float sumf = 0.0f;
@@ -831,9 +852,9 @@ int ggml_cuda_gdn_conv2_fuse(ggml_backend_cuda_context & ctx, ggml_cgraph * cgra
     const int q_heads = (int) qv->ne[1], k_heads = (int) kv->ne[1];
     if (qoff != 0 || koff != (size_t) q_heads*HD*sizeof(float) || (int64_t) (q_heads + k_heads)*HD > C) GC2_FAIL();
     // not written: cont, conv (if SiLU is not in place), the two norms (if the scales are not in place)
-    if ((form_a && hcf_read_after(cgraph, last, cont)) || (conv->data != silu->data && hcf_read_after(cgraph, last, conv)) ||
-            (rn[0]->data != sc[0]->data && hcf_read_after(cgraph, last, rn[0])) ||
-            (rn[1]->data != sc[1]->data && hcf_read_after(cgraph, last, rn[1]))) GC2_FAIL();
+    if ((form_a && ctx.read_after(cgraph, last, cont)) || (conv->data != silu->data && ctx.read_after(cgraph, last, conv)) ||
+            (rn[0]->data != sc[0]->data && ctx.read_after(cgraph, last, rn[0])) ||
+            (rn[1]->data != sc[1]->data && ctx.read_after(cgraph, last, rn[1]))) GC2_FAIL();
     // the outputs must not overlap the inputs (cat is dead after the CONT and may be reused) nor each other
     // (when an output reuses cat's memory, cat is staged into scratch first: blocks would otherwise read columns
     // another block already overwrote)
@@ -857,7 +878,7 @@ int ggml_cuda_gdn_conv2_fuse(ggml_backend_cuda_context & ctx, ggml_cgraph * cgra
     const float sq = ggml_get_op_params_f32(sc[0], 0), bq = ggml_get_op_params_f32(sc[0], 1);
     const float sk = ggml_get_op_params_f32(sc[1], 0), bk = ggml_get_op_params_f32(sc[1], 1);
     const dim3 grid((unsigned) (C/HD), (unsigned) nt);
-    gdn_conv_cat_fused<HD><<<grid, HD, 0, ctx.stream()>>>(cat_d, cs, cc,
+    ggml_cuda_kernel_launch_own(gdn_conv_cat_fused<HD>, ggml_cuda_kernel_launch_params(grid, dim3(HD), (size_t) 0, ctx.stream()), cat_d, cs, cc,
         (const float *) conv->src[1]->data, (int) (conv->src[1]->nb[1]/sizeof(float)), (float *) silu->data, (int) (silu->nb[1]/sizeof(float)),
         (float *) sc[0]->data, (int) (sc[0]->nb[2]/sizeof(float)), (float *) sc[1]->data, (int) (sc[1]->nb[2]/sizeof(float)),
         q_heads, k_heads, eq, ek, sq, bq, sk, bk);
@@ -868,13 +889,244 @@ int ggml_cuda_gdn_conv2_fuse(ggml_backend_cuda_context & ctx, ggml_cgraph * cgra
 }
 
 
+// ---- GDN middle (2026-12-25): what runs between the input matmul and the GDN op of the replay graph, in one kernel ----
+//   GET_ROWS(conv history, window columns) [before the input matmul] ... CONCAT(window, x) -> CPY(columns -> history)
+//   -> up to 3 GET_ROWS (one-row copies of the pending k, v, gate/beta) -> CONT(TRANSPOSE) -> SSM_CONV -> SILU -> q/k RMS_NORM + SCALE
+// One block per 128-channel head: a thread reads all columns of its channel before it writes any (the window and the stored
+// columns are in the same cache row), then runs the arithmetic of gdn_conv_cat_fused for each token. Further blocks copy the
+// pending rows. GGML_CUDA_GDN_MID_FUSE=0: off. ggml_cuda_gdn_conv2_fuse stays for longer batches and other forms.
+static constexpr int GMF_MAX_TOK = 8;
+static constexpr int GMF_MAX_CP  = 3;
+struct gmf_args {
+    const float * hist; int64_t hs; const int32_t * ids; int64_t is;  // [C, n] columns at stride hs, window column ids at stride is
+    const float * x;    int64_t xs;                                   // [C, nt]
+    float * store;      int64_t ss; int off, n_store;                 // columns off .. off + n_store - 1 of [window | x]
+    const float * w;    int64_t ws;
+    float * y;  int64_t ys;
+    float * qo; int64_t qs;
+    float * ko; int64_t ks;
+    int q_heads, k_heads, n_blocks;
+    float eps_q, eps_k, sq, bq, sk, bk;
+    int n_cp;
+    const float4 * cs[GMF_MAX_CP]; const int32_t * ci[GMF_MAX_CP]; int64_t cr[GMF_MAX_CP]; // source, its row id, row stride (float4)
+    float4 * cd[GMF_MAX_CP]; int cn[GMF_MAX_CP];                                           // destination, float4 per row
+};
+
+template <int HD, int NT>
+static __global__ void __launch_bounds__(HD) gdn_mid_fused(const gmf_args a) {
+    const int tid = threadIdx.x;
+    ggml_cuda_pdl_sync();
+    if ((int) blockIdx.x >= a.n_blocks) {
+        int i = ((int) blockIdx.x - a.n_blocks)*HD + tid;
+        for (int k = 0; k < a.n_cp; ++k) {
+            if (i < a.cn[k]) {
+                a.cd[k][i] = a.cs[k][(int64_t) a.ci[k][0]*a.cr[k] + i];
+                return;
+            }
+            i -= a.cn[k];
+        }
+        return;
+    }
+    const int head = blockIdx.x, c = head*HD + tid;
+    float x[GCF_DCONV - 1 + NT], wr[GCF_DCONV], v[NT];
+#pragma unroll
+    for (int j = 0; j < GCF_DCONV; ++j) { wr[j] = a.w[c*a.ws + j]; }
+#pragma unroll
+    for (int j = 0; j < GCF_DCONV - 1; ++j) { x[j] = a.hist[a.ids[j*a.is]*a.hs + c]; }
+#pragma unroll
+    for (int t = 0; t < NT; ++t) { x[GCF_DCONV - 1 + t] = a.x[t*a.xs + c]; }
+#pragma unroll
+    for (int j = 0; j < GCF_DCONV - 1 + NT; ++j) {
+        if (j >= a.off && j < a.off + a.n_store) { a.store[(j - a.off)*a.ss + c] = x[j]; }
+    }
+    const bool is_q = head < a.q_heads, is_k = !is_q && head < a.q_heads + a.k_heads;
+    __shared__ float s_w[NT][HD/32];
+#pragma unroll
+    for (int t = 0; t < NT; ++t) {
+        float sumf = 0.0f;
+#pragma unroll
+        for (int j = 0; j < GCF_DCONV; ++j) { sumf += x[t + j]*wr[j]; }
+        sumf += 0.0f;
+        v[t] = ggml_cuda_op_silu_single(sumf);
+        a.y[t*a.ys + c] = v[t];
+        if (is_q || is_k) {
+            float ss = v[t]*v[t];
+#pragma unroll
+            for (int o = 16; o > 0; o >>= 1) { ss += ggml_cuda_shfl_xor(ss, o, 32); }
+            if (tid % 32 == 0) { s_w[t][tid/32] = ss; }
+        }
+    }
+    if (!is_q && !is_k) {
+        return;
+    }
+    __syncthreads();
+#pragma unroll
+    for (int t = 0; t < NT; ++t) {
+        float tot = 0.0f;
+#pragma unroll
+        for (int i = 0; i < HD/32; ++i) { tot += s_w[t][i]; }
+        const float scale = rsqrtf(tot / (float) HD + (is_q ? a.eps_q : a.eps_k));
+        const float r = scale*v[t];
+        if (is_q) {
+            a.qo[t*a.qs + c] = r*a.sq + a.bq;
+        } else {
+            a.ko[t*a.ks + c - a.q_heads*HD] = r*a.sk + a.bk;
+        }
+    }
+}
+
+#define GMF_FAIL() do { static bool told = false; static const bool dbg = getenv("GGML_CUDA_GDN_CONV_DEBUG") != nullptr; \
+    if (dbg && !told) { told = true; fprintf(stderr, "ggml_cuda_gdn_mid_fuse: no match at hc-fused.cu:%d (node %d %s)\n", __LINE__, i, cat->name); } \
+    return 0; } while (0)
+// i: the CONCAT. Fills a and nt, returns the last node of the run (0: no match)
+static int gmf_match(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, const int i, gmf_args & a, int & nt_out) {
+    constexpr int HD = 128;
+    const ggml_tensor * cat = cgraph->nodes[i];
+    const ggml_tensor * gr = cat->src[0], * x = cat->src[1];
+    if (cat->op != GGML_OP_CONCAT || ggml_get_op_params_i32(cat, 0) != 1 || gr->op != GGML_OP_GET_ROWS || cat->type != GGML_TYPE_F32 ||
+            cat->ne[2] != 1 || cat->ne[3] != 1 || cat->ne[0] % HD != 0) return 0;
+    const int64_t C = cat->ne[0], nt = x->ne[1];
+    const ggml_tensor * hist = gr->src[0], * ids = gr->src[1];
+    if (gr->ne[1] != GCF_DCONV - 1 || nt < 1 || nt > GMF_MAX_TOK) return 0;
+    if (x->type != GGML_TYPE_F32 || x->nb[0] != sizeof(float) || x->ne[0] != C || hist->type != GGML_TYPE_F32 || hist->nb[0] != sizeof(float) ||
+            hist->ne[0] != C || hist->ne[2] != 1 || ids->type != GGML_TYPE_I32 || ids->ne[1] != 1 || hist->nb[1] % (C*sizeof(float)) != 0) GMF_FAIL();
+    const ggml_tensor * cpy = nullptr, * cont = nullptr, * conv = nullptr, * silu = nullptr, * rn[2] = {}, * sc[2] = {}, * cp[GMF_MAX_CP] = {};
+    int n_cp = 0, stage = 0, last = -1;
+    const int n = cgraph->n_nodes;
+    for (int j = i + 1; j < n && last < 0; ++j) {
+        const ggml_tensor * t = cgraph->nodes[j];
+        if (gcf_skippable(t)) continue;
+        if (stage == 0 && t->op == GGML_OP_CPY && cpy == nullptr && hcf_base(t->src[0]) == cat) { cpy = t; continue; }
+        if (stage == 0 && t->op == GGML_OP_GET_ROWS && n_cp < GMF_MAX_CP) {
+            const ggml_tensor * r = t->src[0];
+            if (r->type != GGML_TYPE_F32 || t->type != GGML_TYPE_F32 || !ggml_is_contiguous(r) || t->ne[1] != 1 || t->ne[2] != 1 || t->ne[3] != 1 ||
+                    t->ne[0] % 4 != 0 || (uintptr_t) r->data % 16 != 0 || (uintptr_t) t->data % 16 != 0 || t->src[1]->type != GGML_TYPE_I32) GMF_FAIL();
+            cp[n_cp++] = t; continue;
+        }
+        if (stage == 0 && t->op == GGML_OP_CONT && t->src[0]->op == GGML_OP_TRANSPOSE && t->src[0]->src[0] == cat && cpy) { cont = t; stage = 1; continue; }
+        if (stage == 1 && t->op == GGML_OP_SSM_CONV && t->src[0] == cont && t->src[2] == nullptr) {
+            const ggml_tensor * cw = t->src[1];
+            if (cw->type != GGML_TYPE_F32 || cw->ne[0] != GCF_DCONV || cw->ne[1] != C || cw->nb[0] != sizeof(float) ||
+                    t->ne[0] != C || t->ne[1] != nt || t->ne[2] != 1 || t->nb[0] != sizeof(float)) GMF_FAIL();
+            conv = t; stage = 2; continue;
+        }
+        if (stage == 2 && t->op == GGML_OP_UNARY && ggml_get_unary_op(t) == GGML_UNARY_OP_SILU && t->src[0] == conv && ggml_is_contiguous(t)) {
+            silu = t; stage = 3; continue;
+        }
+        if ((stage == 3 || stage == 5) && t->op == GGML_OP_RMS_NORM && hcf_base(t->src[0]) == silu && t->src[0]->ne[0] == HD &&
+                t->src[0]->nb[1] == HD*sizeof(float) && t->src[0]->ne[2] == nt && t->src[0]->nb[2] == silu->nb[1] &&
+                t->src[0]->ne[3] == 1 && ggml_is_contiguous(t)) {
+            rn[stage/2 - 1] = t; stage++; continue;
+        }
+        if ((stage == 4 || stage == 6) && t->op == GGML_OP_SCALE && t->src[0] == rn[stage/2 - 2] && ggml_is_contiguous(t)) {
+            sc[stage/2 - 2] = t; stage++;
+            if (stage == 7) last = j;
+            continue;
+        }
+        GMF_FAIL();
+    }
+    if (last < 0) GMF_FAIL();
+    // the stored columns: a run of columns of cat, into the history with the column stride a whole number of columns
+    const ggml_tensor * tail = cpy->src[0];
+    const int64_t toff = (const char *) tail->data - (const char *) cat->data;
+    if (tail->ne[0] != C || tail->nb[1] != cat->nb[1] || tail->ne[2] != 1 || tail->ne[3] != 1 || toff % (int64_t) cat->nb[1] != 0 || !ggml_is_contiguous(cat) ||
+            cpy->type != GGML_TYPE_F32 || !ggml_are_same_shape(tail, cpy) || cpy->nb[0] != sizeof(float) || cpy->nb[1] % (C*sizeof(float)) != 0) GMF_FAIL();
+    const ggml_tensor * qv = rn[0]->src[0], * kv = rn[1]->src[0];
+    const size_t qoff = (const char *) qv->data - (const char *) silu->data, koff = (const char *) kv->data - (const char *) silu->data;
+    const int q_heads = (int) qv->ne[1], k_heads = (int) kv->ne[1];
+    if (qoff != 0 || koff != (size_t) q_heads*HD*sizeof(float) || (int64_t) (q_heads + k_heads)*HD > C) GMF_FAIL();
+    // not written: the gathered window, cat, cont, conv, the norms (unless the next one is in place)
+    if (ctx.read_after(cgraph, i, gr) || ctx.read_after(cgraph, last, cat) || ctx.read_after(cgraph, last, cont) ||
+            (conv->data != silu->data && ctx.read_after(cgraph, last, conv)) ||
+            (rn[0]->data != sc[0]->data && ctx.read_after(cgraph, last, rn[0])) ||
+            (rn[1]->data != sc[1]->data && ctx.read_after(cgraph, last, rn[1]))) GMF_FAIL();
+    // everything is written at the CONCAT's place: an output must not overlap an input or another output. The one exception:
+    // the stored columns and the window, whole columns apart (a thread reads its channel before it writes it)
+    const ggml_tensor * outs[4 + GMF_MAX_CP] = { cpy, silu, sc[0], sc[1] };
+    const ggml_tensor * ins[4 + 2*GMF_MAX_CP] = { hist, x, ids, conv->src[1] };
+    int no = 4, ni = 4;
+    for (int k = 0; k < n_cp; ++k) { outs[no++] = cp[k]; ins[ni++] = cp[k]->src[0]; ins[ni++] = cp[k]->src[1]; }
+    for (int o = 0; o < no; ++o) {
+        for (int q = 0; q < ni; ++q) {
+            if (o == 0 && q == 0 && ((const char *) cpy->data - (const char *) hist->data) % (int64_t) (C*sizeof(float)) == 0) continue;
+            if (hcf_overlap(outs[o], ins[q])) GMF_FAIL();
+        }
+        for (int q = o + 1; q < no; ++q) { if (hcf_overlap(outs[o], outs[q])) GMF_FAIL(); }
+    }
+    a = {};
+    a.hist = (const float *) hist->data; a.hs = hist->nb[1]/sizeof(float); a.ids = (const int32_t *) ids->data; a.is = ids->nb[0]/sizeof(int32_t);
+    a.x = (const float *) x->data; a.xs = x->nb[1]/sizeof(float);
+    a.store = (float *) cpy->data; a.ss = cpy->nb[1]/sizeof(float); a.off = (int) (toff/(int64_t) cat->nb[1]); a.n_store = (int) tail->ne[1];
+    a.w = (const float *) conv->src[1]->data; a.ws = conv->src[1]->nb[1]/sizeof(float);
+    a.y = (float *) silu->data; a.ys = silu->nb[1]/sizeof(float);
+    a.qo = (float *) sc[0]->data; a.qs = sc[0]->nb[2]/sizeof(float);
+    a.ko = (float *) sc[1]->data; a.ks = sc[1]->nb[2]/sizeof(float);
+    a.q_heads = q_heads; a.k_heads = k_heads; a.n_blocks = (int) (C/HD);
+    a.eps_q = ggml_get_op_params_f32(rn[0], 0); a.eps_k = ggml_get_op_params_f32(rn[1], 0);
+    a.sq = ggml_get_op_params_f32(sc[0], 0); a.bq = ggml_get_op_params_f32(sc[0], 1);
+    a.sk = ggml_get_op_params_f32(sc[1], 0); a.bk = ggml_get_op_params_f32(sc[1], 1);
+    a.n_cp = n_cp;
+    for (int k = 0; k < n_cp; ++k) {
+        a.cs[k] = (const float4 *) cp[k]->src[0]->data; a.ci[k] = (const int32_t *) cp[k]->src[1]->data;
+        a.cr[k] = cp[k]->src[0]->nb[1]/sizeof(float4);  a.cd[k] = (float4 *) cp[k]->data; a.cn[k] = (int) (cp[k]->ne[0]/4);
+        if (cp[k]->src[0]->nb[1] % sizeof(float4) != 0) GMF_FAIL();
+    }
+    nt_out = (int) nt;
+    return last;
+}
+
+// returns the nodes to skip after i; -1: node i itself is left to the CONCAT that follows (the window's GET_ROWS)
+int ggml_cuda_gdn_mid_fuse(ggml_backend_cuda_context & ctx, ggml_cgraph * cgraph, int i) {
+    static const bool enabled = getenv("GGML_CUDA_GDN_MID_FUSE") == nullptr || atoi(getenv("GGML_CUDA_GDN_MID_FUSE")) != 0;
+    const ggml_tensor * t = cgraph->nodes[i];
+    if (!enabled || (t->op != GGML_OP_GET_ROWS && t->op != GGML_OP_CONCAT)) return 0;
+    // the match made at the GET_ROWS, for its CONCAT in the same evaluation
+    static thread_local struct { const ggml_cgraph * g = nullptr; const ggml_tensor * cat = nullptr; int i = -1, last = 0, nt = 0; gmf_args a; } m;
+    if (t->op == GGML_OP_GET_ROWS) {
+        m.cat = nullptr;
+        if (t->ne[1] != GCF_DCONV - 1 || t->type != GGML_TYPE_F32) return 0;
+        int j = i + 1;
+        while (j < cgraph->n_nodes && gcf_skippable(cgraph->nodes[j])) ++j;
+        if (j >= cgraph->n_nodes || cgraph->nodes[j]->op != GGML_OP_MUL_MAT) return 0;
+        const ggml_tensor * mm = cgraph->nodes[j++];
+        while (j < cgraph->n_nodes && gcf_skippable(cgraph->nodes[j])) ++j;
+        if (j >= cgraph->n_nodes || cgraph->nodes[j]->op != GGML_OP_CONCAT || cgraph->nodes[j]->src[0] != t) return 0;
+        // the matmul runs before the gather now: it must leave the gather's inputs alone
+        if (hcf_overlap(mm, t->src[0]) || hcf_overlap(mm, t->src[1])) return 0;
+        const int last = gmf_match(ctx, cgraph, j, m.a, m.nt);
+        if (last == 0) return 0;
+        m.g = cgraph; m.cat = cgraph->nodes[j]; m.i = j; m.last = last;
+        return -1;
+    }
+    if (m.cat != t || m.g != cgraph || m.i != i) return 0;   // not deferred: the window was gathered as usual
+    m.cat = nullptr;
+    constexpr int HD = 128;
+    int n4 = 0;
+    for (int k = 0; k < m.a.n_cp; ++k) { n4 += m.a.cn[k]; }
+    const ggml_cuda_kernel_launch_params lp(dim3(m.a.n_blocks + (n4 + HD - 1)/HD), dim3(HD), (size_t) 0, ctx.stream());
+    switch (m.nt) {
+        case 1: ggml_cuda_kernel_launch_own(gdn_mid_fused<HD, 1>, lp, m.a); break;
+        case 2: ggml_cuda_kernel_launch_own(gdn_mid_fused<HD, 2>, lp, m.a); break;
+        case 3: ggml_cuda_kernel_launch_own(gdn_mid_fused<HD, 3>, lp, m.a); break;
+        case 4: ggml_cuda_kernel_launch_own(gdn_mid_fused<HD, 4>, lp, m.a); break;
+        case 5: ggml_cuda_kernel_launch_own(gdn_mid_fused<HD, 5>, lp, m.a); break;
+        case 6: ggml_cuda_kernel_launch_own(gdn_mid_fused<HD, 6>, lp, m.a); break;
+        case 7: ggml_cuda_kernel_launch_own(gdn_mid_fused<HD, 7>, lp, m.a); break;
+        case 8: ggml_cuda_kernel_launch_own(gdn_mid_fused<HD, 8>, lp, m.a); break;
+    }
+    static bool said = false;
+    if (!said) { said = true; fprintf(stderr, "ggml_cuda_gdn_mid_fuse: fused %d nodes (%d tokens, %d stored columns, %d pending copies)\n", m.last - i + 1, m.nt, m.a.n_store, m.a.n_cp); }
+    return m.last - i;
+}
+
 // ---- GDN gates (2026-12-12): ADD(alpha, dt_bias) -> SOFTPLUS -> MUL(ssm_a) and SIGMOID(beta) in one kernel ----
 // alpha and beta are views of the same beta_alpha matmul output; per element the same expressions as bin_bcast (x + b, x * a),
 // op_softplus and op_sigmoid (unary.cu), so the outputs are the same bits. GGML_CUDA_GDN_GATES_FUSE=0 turns it off.
-static __global__ void gdn_gates_fused(const float * __restrict__ al, const int sa, const float * __restrict__ be, const int sb,
-        const float * __restrict__ bias, const float * __restrict__ A, float * __restrict__ g, const int sg,
-        float * __restrict__ bs, const int ss, const int H, const int n) {
+static __global__ void gdn_gates_fused(const float * al, const int sa, const float * be, const int sb,
+        const float * bias, const float * A, float * g, const int sg,
+        float * bs, const int ss, const int H, const int n) {
     const int i = blockIdx.x*blockDim.x + threadIdx.x;
+    ggml_cuda_pdl_sync();
     if (i >= H*n) return;
     const int h = i % H, t = i / H;
     const float x  = al[t*sa + h] + bias[h];
@@ -915,14 +1167,14 @@ int ggml_cuda_gdn_gates_fuse(ggml_backend_cuda_context & ctx, ggml_cgraph * cgra
         return 0;
     }
     const ggml_tensor * be = sg->src[0];
-    if (hcf_read_after(cgraph, last, add) || hcf_read_after(cgraph, last, sp)) return 0;
+    if (ctx.read_after(cgraph, last, add) || ctx.read_after(cgraph, last, sp)) return 0;
     // the gate and beta outputs must not overlap the matmul output they read, the weights, or each other
     if (hcf_overlap(mul, ba) || hcf_overlap(sg, ba) || hcf_overlap(mul, sg) || hcf_overlap(mul, bias) || hcf_overlap(mul, A)) {
         if (dbg) { static int told = 0; if (told++ < 2) fprintf(stderr, "ggml_cuda_gdn_gates_fuse: overlap at node %d %s\n", i, add->name); }
         return 0;
     }
     const int tot = (int) (H*n);
-    gdn_gates_fused<<<(tot + 127)/128, 128, 0, ctx.stream()>>>((const float *) al->data, (int) (al->nb[1]/sizeof(float)),
+    ggml_cuda_kernel_launch_own(gdn_gates_fused, ggml_cuda_kernel_launch_params(dim3((tot + 127)/128), dim3(128), (size_t) 0, ctx.stream()), (const float *) al->data, (int) (al->nb[1]/sizeof(float)),
         (const float *) be->data, (int) (be->nb[2]/sizeof(float)), (const float *) bias->data, (const float *) A->data,
         (float *) mul->data, (int) (mul->nb[1]/sizeof(float)), (float *) sg->data, (int) (sg->nb[2]/sizeof(float)), (int) H, (int) n);
     CUDA_CHECK(cudaGetLastError());

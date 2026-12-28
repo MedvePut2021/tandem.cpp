@@ -431,9 +431,10 @@ static bool ggml_cuda_cpy_as_memcpy_2d(const ggml_tensor * src0, const ggml_tens
 // per token, 0.26 ms) for at most a few hundred KiB. The widest move (16, 8, 4 or 1 bytes) every address and pitch allows.
 // GGML_CUDA_CPY_MEMCPY=1: the memcpy calls as before; larger than GGML_CUDA_CPY_KERNEL_MAX bytes (default 4 MiB): memcpy.
 template <typename T>
-static __global__ void k_copy_rows(const char * __restrict__ src, char * __restrict__ dst, const int64_t w, const int64_t height,
+static __global__ void k_copy_rows(const char * src, char * dst, const int64_t w, const int64_t height,
         const int64_t spitch, const int64_t dpitch) { // w: elements of T per row
     const int64_t n = w*height;
+    ggml_cuda_pdl_sync();
     for (int64_t i = (int64_t) blockIdx.x*blockDim.x + threadIdx.x; i < n; i += (int64_t) gridDim.x*blockDim.x) {
         const int64_t r = i / w, c = i % w;
         ((T *) (dst + r*dpitch))[c] = ((const T *) (src + r*spitch))[c];
@@ -451,11 +452,12 @@ static bool ggml_cuda_copy_kernel(const char * src, char * dst, size_t width, si
     const int64_t w = (int64_t) (width/es), n = w*(int64_t) height;
     const int threads = 256;
     const int blocks = (int) std::min<int64_t>((n + threads - 1)/threads, 1024);
+    const ggml_cuda_kernel_launch_params lp(dim3(blocks), dim3(threads), (size_t) 0, stream);
     switch (es) {
-        case 16: k_copy_rows<uint4><<<blocks, threads, 0, stream>>>(src, dst, w, height, spitch, dpitch); break;
-        case 8:  k_copy_rows<uint2><<<blocks, threads, 0, stream>>>(src, dst, w, height, spitch, dpitch); break;
-        case 4:  k_copy_rows<uint32_t><<<blocks, threads, 0, stream>>>(src, dst, w, height, spitch, dpitch); break;
-        default: k_copy_rows<uint8_t><<<blocks, threads, 0, stream>>>(src, dst, w, height, spitch, dpitch); break;
+        case 16: ggml_cuda_kernel_launch_own(k_copy_rows<uint4>, lp, src, dst, w, height, spitch, dpitch); break;
+        case 8:  ggml_cuda_kernel_launch_own(k_copy_rows<uint2>, lp, src, dst, w, height, spitch, dpitch); break;
+        case 4:  ggml_cuda_kernel_launch_own(k_copy_rows<uint32_t>, lp, src, dst, w, height, spitch, dpitch); break;
+        default: ggml_cuda_kernel_launch_own(k_copy_rows<uint8_t>, lp, src, dst, w, height, spitch, dpitch); break;
     }
     return true;
 }

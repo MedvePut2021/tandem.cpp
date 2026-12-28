@@ -1473,6 +1473,10 @@ struct ggml_backend_cuda_context {
     ggml_cuda_q8_cache_entry q8_cache[GGML_CUDA_Q8_CACHE_N];
     char *   q8_cache_mem  = nullptr; // allocated once: captured CUDA graphs keep these addresses
 
+    // GGML_CUDA_L2_WARM: the weights the graph reads next, staged in L2 while a HOST_ADD waits for the CPU
+    struct { const void * p[16]; size_t n16[16]; int n = 0; } l2_warm;
+    uint32_t * l2_warm_stop = nullptr;
+
     // GGML_SCHED_BATCH_INPUTS=3: packed input uploads (ggml_backend_cuda_set_tensors_packed), two pinned/device slots
     char *      pack_host[2] = {};
     char *      pack_dev[2]  = {};
@@ -1483,6 +1487,15 @@ struct ggml_backend_cuda_context {
     cudaEvent_t gather_ev[8]   = {};
     int         gather_i       = 0;
     uint64_t q8_cache_epoch = 1;
+
+    // last node of the current graph that reads a tensor or a view of it, built once per graph evaluation (q8_cache_epoch):
+    // the fusions ask it for every result they do not write, and a scan of the rest of the graph each time added ~30 ms per recorded graph
+    struct last_reader_index {
+        uint64_t epoch = 0;
+        const ggml_cgraph * graph = nullptr;
+        std::vector<std::pair<const ggml_tensor *, int>> slots; // open addressing, power of two
+    } last_reader;
+    bool read_after(const ggml_cgraph * cgraph, int after, const ggml_tensor * t);
     int      q8_cache_next  = 0;
 
     cudaStream_t streams[GGML_CUDA_MAX_DEVICES][GGML_CUDA_MAX_STREAMS] = {};
@@ -1672,6 +1685,19 @@ static __inline__ void ggml_cuda_kernel_launch(Kernel kernel, const ggml_cuda_ke
     }
 #endif //defined(GGML_CUDA_USE_PDL)
 
+    kernel<<<launch_params.block_nums, launch_params.block_dims, launch_params.shmem, launch_params.stream>>>(std::forward<Args>(args)... );
+    CUDA_CHECK(cudaGetLastError());
+}
+
+// tandem.cpp's own small decode kernels: overlapped launches too (GGML_CUDA_PDL_OWN=0: plain launches). The kernel must call
+// ggml_cuda_pdl_sync() on every path before it reads what an earlier kernel wrote and before it writes
+template<typename Kernel, typename... Args>
+static __inline__ void ggml_cuda_kernel_launch_own(Kernel kernel, const ggml_cuda_kernel_launch_params & launch_params, Args&&... args) {
+    static const bool on = getenv("GGML_CUDA_PDL_OWN") == nullptr || atoi(getenv("GGML_CUDA_PDL_OWN")) != 0;
+    if (on) {
+        ggml_cuda_kernel_launch(kernel, launch_params, std::forward<Args>(args)...);
+        return;
+    }
     kernel<<<launch_params.block_nums, launch_params.block_dims, launch_params.shmem, launch_params.stream>>>(std::forward<Args>(args)... );
     CUDA_CHECK(cudaGetLastError());
 }
