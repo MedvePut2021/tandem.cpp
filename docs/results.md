@@ -140,6 +140,8 @@ Two runs. The model is larger than the RAM, so experts are read from the SSD.
 
 2026-12-28, a build shortly before the release: tandem.cpp 18–23 tok/s with drafts and 18 without, PolyStrata 22, Strata 6–9. Long prompts take tandem.cpp 12–17 s.
 
+2026-12-29, the v0.8.0 Windows zip itself, two runs: 18 tok/s with drafts and 17 without, long prompts 12–15 s. The earlier build, in turn on the same day: 19 and 16, so the two are level. The other engines were not run again.
+
 ### Other models against v0.7.3
 
 2026-12-29, v0.7.3 and v0.8.0 in turn on the same PC, averages of two runs each (v0.7.3 on the RTX 5090 with Qwen3.8: three): six short questions for the decode speed, then the time to the first token of prompts of about 800, 4,000 and
