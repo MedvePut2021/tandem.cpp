@@ -18,10 +18,29 @@ jobs:
       - name: Install ROCm SDK (TheRock gfx120X) and Ninja
         run: |
           pip install ninja
-          pip install --pre --index-url https://rocm.nightlies.amd.com/v2/gfx120X-all/ "rocm[libraries,devel]"
+          pip install --pre --index-url https://amd.com "rocm[libraries,devel]"
           rocm-sdk init
+
       - name: Setup MSVC
         uses: ilammy/msvc-dev-cmd@v1
+
+      - name: Patch ROCm HIP header for MSVC cmath conflict
+        shell: pwsh
+        run: |
+          $ROCM_ROOT = (rocm-sdk path --root).Trim()
+          $wrapperFile = Get-ChildItem -Path "$ROCM_ROOT\lib\llvm\lib\clang" -Filter "__clang_hip_runtime_wrapper.h" -Recurse | Select-Object -First 1
+          if (-not $wrapperFile) {
+            Write-Error "Wrapper header not found in $ROCM_ROOT"
+            exit 1
+          }
+          Write-Host "Found wrapper: $($wrapperFile.FullName)"
+          $content = Get-Content $wrapperFile.FullName -Raw
+          if ($content -match '#include\s*<__clang_cuda_math_forward_declares\.h>') {
+            $content = $content -replace '#include\s*<__clang_cuda_math_forward_declares\.h>\r?\n?', ''
+            $content = $content -replace '(#include\s*<cmath>)', "#include <__clang_cuda_math_forward_declares.h>`r`n`$1"
+            Set-Content $wrapperFile.FullName -Value $content -NoNewline
+            Write-Host "Successfully patched __clang_hip_runtime_wrapper.h"
+          }
 
       - name: Configure and Build
         shell: cmd
@@ -34,39 +53,16 @@ jobs:
           set DEVICE_LIB_PATH=%ROCM_ROOT%\lib\llvm\amdgcn\bitcode
           set HIP_DEVICE_LIB_PATH=%ROCM_ROOT%\lib\llvm\amdgcn\bitcode
           set PATH=%ROCM_ROOT%\bin;%ROCM_ROOT%\lib\llvm\bin;%PATH%
-          set CC=%ROCM_ROOT%\lib\llvm\bin\clang.exe
-          set CXX=%ROCM_ROOT%\lib\llvm\bin\clang++.exe
+          set HIPCXX=%ROCM_ROOT%\lib\llvm\bin\clang++.exe
           cmake -B build -G Ninja ^
             -DGGML_HIP=ON ^
             -DGGML_HIP_GRAPHS=ON ^
             -DGPU_TARGETS=gfx1200 ^
             -DCMAKE_BUILD_TYPE=Release ^
-            -DCMAKE_C_COMPILER="%CC%" ^
-            -DCMAKE_CXX_COMPILER="%CXX%" ^
-            -DCMAKE_HIP_COMPILER="%CXX%" ^
+            -DCMAKE_C_COMPILER=cl ^
+            -DCMAKE_CXX_COMPILER=cl ^
+            -DCMAKE_HIP_COMPILER="%HIPCXX%" ^
             -DCMAKE_HIP_FLAGS="--rocm-path=%ROCM_ROOT_FWD% --rocm-device-lib-path=%ROCM_ROOT_FWD%/lib/llvm/amdgcn/bitcode" ^
-            -DCMAKE_CXX_FLAGS="--rocm-path=%ROCM_ROOT_FWD%" ^
-            -DLLAMA_CURL=OFF
-          cmake --build build -j --target llama-server tandem-server
-
-      - name: Configure and Build
-        shell: cmd
-        run: |
-          call "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvars64.bat"
-          for /f "delims=" %%i in ('rocm-sdk path --root') do set ROCM_ROOT=%%i
-          set HIP_PATH=%ROCM_ROOT%
-          set ROCM_PATH=%ROCM_ROOT%
-          set HIP_PLATFORM=amd
-          set PATH=%ROCM_ROOT%\bin;%ROCM_ROOT%\lib\llvm\bin;%PATH%
-          set CC=%ROCM_ROOT%\lib\llvm\bin\clang.exe
-          set CXX=%ROCM_ROOT%\lib\llvm\bin\clang++.exe
-          cmake -B build -G Ninja ^
-            -DGGML_HIP=ON ^
-            -DGGML_HIP_GRAPHS=ON ^
-            -DGPU_TARGETS=gfx1200 ^
-            -DCMAKE_BUILD_TYPE=Release ^
-            -DCMAKE_C_COMPILER="%CC%" ^
-            -DCMAKE_CXX_COMPILER="%CXX%" ^
             -DLLAMA_CURL=OFF
           cmake --build build -j --target llama-server tandem-server
 
@@ -75,15 +71,12 @@ jobs:
         run: |
           $ROCM_ROOT = (rocm-sdk path --root).Trim()
           New-Item -ItemType Directory -Force -Path release_pkg
-          # exe/dll проекта
           Copy-Item build\bin\*.exe release_pkg\
           Copy-Item build\bin\*.dll release_pkg\ -ErrorAction SilentlyContinue
-          # runtime DLL ROCm
           Copy-Item "$ROCM_ROOT\bin\amdhip64*.dll" release_pkg\ -ErrorAction SilentlyContinue
           Copy-Item "$ROCM_ROOT\bin\rocblas.dll" release_pkg\ -ErrorAction SilentlyContinue
           Copy-Item "$ROCM_ROOT\bin\hipblas.dll" release_pkg\ -ErrorAction SilentlyContinue
           Copy-Item "$ROCM_ROOT\bin\hipblaslt.dll" release_pkg\ -ErrorAction SilentlyContinue
-          # ядра Tensile (критически важно)
           Copy-Item "$ROCM_ROOT\bin\rocblas\library" release_pkg\rocblas\ -Recurse -ErrorAction SilentlyContinue
           Copy-Item "$ROCM_ROOT\bin\hipblaslt\library" release_pkg\hipblaslt\ -Recurse -ErrorAction SilentlyContinue
 
