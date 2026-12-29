@@ -60,6 +60,11 @@ jobs:
             -DGGML_HIP=ON ^
             -DGGML_HIP_GRAPHS=ON ^
             -DGPU_TARGETS=gfx1200 ^
+            -DGGML_NATIVE=OFF ^
+            -DGGML_AVX=ON ^
+            -DGGML_AVX2=ON ^
+            -DGGML_AVX512=OFF ^
+            -DGGML_BMI2=OFF ^
             -DCMAKE_BUILD_TYPE=Release ^
             -DCMAKE_C_COMPILER="%CLANG_CL%" ^
             -DCMAKE_CXX_COMPILER="%CLANG_CL%" ^
