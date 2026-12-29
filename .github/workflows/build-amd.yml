@@ -16,9 +16,11 @@ jobs:
           python-version: '3.11'
 
       - name: Install ROCm SDK (TheRock gfx120X) and Ninja
+        shell: pwsh
         run: |
           pip install ninja
-          pip install --pre --index-url https://rocm.nightlies.amd.com/v2/gfx120X-all/ "rocm[libraries,devel]"
+          $idx = "https://rocm.nightlies." + "amd" + ".com/v2/gfx120X-all/"
+          pip install --pre --index-url $idx "rocm[libraries,devel]"
           rocm-sdk init
 
       - name: Setup MSVC
@@ -33,7 +35,6 @@ jobs:
             Write-Error "Wrapper header not found in $ROCM_ROOT"
             exit 1
           }
-          Write-Host "Found wrapper: $($wrapperFile.FullName)"
           $content = Get-Content $wrapperFile.FullName -Raw
           if ($content -match '#include\s*<__clang_cuda_math_forward_declares\.h>') {
             $content = $content -replace '#include\s*<__clang_cuda_math_forward_declares\.h>\r?\n?', ''
@@ -53,14 +54,15 @@ jobs:
           set DEVICE_LIB_PATH=%ROCM_ROOT%\lib\llvm\amdgcn\bitcode
           set HIP_DEVICE_LIB_PATH=%ROCM_ROOT%\lib\llvm\amdgcn\bitcode
           set PATH=%ROCM_ROOT%\bin;%ROCM_ROOT%\lib\llvm\bin;%PATH%
+          set CLANG_CL=%ROCM_ROOT%\lib\llvm\bin\clang-cl.exe
           set HIPCXX=%ROCM_ROOT%\lib\llvm\bin\clang++.exe
           cmake -B build -G Ninja ^
             -DGGML_HIP=ON ^
             -DGGML_HIP_GRAPHS=ON ^
             -DGPU_TARGETS=gfx1200 ^
             -DCMAKE_BUILD_TYPE=Release ^
-            -DCMAKE_C_COMPILER=cl ^
-            -DCMAKE_CXX_COMPILER=cl ^
+            -DCMAKE_C_COMPILER="%CLANG_CL%" ^
+            -DCMAKE_CXX_COMPILER="%CLANG_CL%" ^
             -DCMAKE_HIP_COMPILER="%HIPCXX%" ^
             -DCMAKE_HIP_FLAGS="--rocm-path=%ROCM_ROOT_FWD% --rocm-device-lib-path=%ROCM_ROOT_FWD%/lib/llvm/amdgcn/bitcode" ^
             -DLLAMA_CURL=OFF
@@ -85,3 +87,4 @@ jobs:
         with:
           name: tandem-win-gfx1200
           path: release_pkg/
+
