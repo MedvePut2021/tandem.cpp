@@ -19,47 +19,45 @@ jobs:
         run: |
           pip install ninja
           pip install --pre --index-url https://rocm.nightlies.amd.com/v2/gfx120X-all/ "rocm[libraries,devel]"
+          rocm-sdk init
 
       - name: Configure and Build
-        shell: pwsh
+        shell: cmd
         run: |
-          # Получение корневого пути ROCm
-          $ROCM_ROOT = python -c "import rocm_sdk, os; print(os.path.dirname(rocm_sdk.__file__))"
-          $ROCM_ROOT = Split-Path $ROCM_ROOT -Parent
-          
-          # Ключевые переменные окружения
-          $env:HIP_PATH = $ROCM_ROOT
-          $env:ROCM_PATH = $ROCM_ROOT
-          $env:HIP_PLATFORM = "amd"
-          $env:DEVICE_LIB_PATH = "$ROCM_ROOT\lib\llvm\amdgcn\bitcode"
-          $env:HIP_DEVICE_LIB_PATH = "$ROCM_ROOT\lib\llvm\amdgcn\bitcode"
-          
-          # Добавление bin в PATH
-          $env:PATH = "$ROCM_ROOT\bin;$ROCM_ROOT\lib\llvm\bin;$env:PATH"
-          
-          # Компилятор и rc компилятор
-          $CLANG = "$ROCM_ROOT\lib\llvm\bin\clang.exe"
-          $CLANGXX = "$ROCM_ROOT\lib\llvm\bin\clang++.exe"
-          $RC = "C:\Program Files (x86)\Windows Kits\10\bin\10.0.26100.0\x64\rc.exe"
-          
-          cmake -B build -G Ninja `
-            -DGGML_HIP=ON `
-            -DGGML_HIP_GRAPHS=ON `
-            -DGPU_TARGETS=gfx1200 `
-            -DCMAKE_BUILD_TYPE=Release `
-            -DCMAKE_C_COMPILER="$CLANG" `
-            -DCMAKE_CXX_COMPILER="$CLANGXX" `
-            -DCMAKE_RC_COMPILER="$RC" `
+          call "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvars64.bat"
+          for /f "delims=" %%i in ('rocm-sdk path --root') do set ROCM_ROOT=%%i
+          set HIP_PATH=%ROCM_ROOT%
+          set ROCM_PATH=%ROCM_ROOT%
+          set HIP_PLATFORM=amd
+          set PATH=%ROCM_ROOT%\bin;%ROCM_ROOT%\lib\llvm\bin;%PATH%
+          set CC=%ROCM_ROOT%\lib\llvm\bin\clang.exe
+          set CXX=%ROCM_ROOT%\lib\llvm\bin\clang++.exe
+          cmake -B build -G Ninja ^
+            -DGGML_HIP=ON ^
+            -DGGML_HIP_GRAPHS=ON ^
+            -DGPU_TARGETS=gfx1200 ^
+            -DCMAKE_BUILD_TYPE=Release ^
+            -DCMAKE_C_COMPILER="%CC%" ^
+            -DCMAKE_CXX_COMPILER="%CXX%" ^
             -DLLAMA_CURL=OFF
-          
           cmake --build build -j --target llama-server tandem-server
 
       - name: Package artifacts
         shell: pwsh
         run: |
+          $ROCM_ROOT = (rocm-sdk path --root).Trim()
           New-Item -ItemType Directory -Force -Path release_pkg
+          # exe/dll проекта
           Copy-Item build\bin\*.exe release_pkg\
           Copy-Item build\bin\*.dll release_pkg\ -ErrorAction SilentlyContinue
+          # runtime DLL ROCm
+          Copy-Item "$ROCM_ROOT\bin\amdhip64*.dll" release_pkg\ -ErrorAction SilentlyContinue
+          Copy-Item "$ROCM_ROOT\bin\rocblas.dll" release_pkg\ -ErrorAction SilentlyContinue
+          Copy-Item "$ROCM_ROOT\bin\hipblas.dll" release_pkg\ -ErrorAction SilentlyContinue
+          Copy-Item "$ROCM_ROOT\bin\hipblaslt.dll" release_pkg\ -ErrorAction SilentlyContinue
+          # ядра Tensile (критически важно)
+          Copy-Item "$ROCM_ROOT\bin\rocblas\library" release_pkg\rocblas\ -Recurse -ErrorAction SilentlyContinue
+          Copy-Item "$ROCM_ROOT\bin\hipblaslt\library" release_pkg\hipblaslt\ -Recurse -ErrorAction SilentlyContinue
 
       - name: Upload Build
         uses: actions/upload-artifact@v4
