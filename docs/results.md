@@ -12,7 +12,7 @@ Bold rows are tandem.cpp, not the fastest number.
 
 \* Strata still drafts repeated text with drafting off, which helps it most on JSON.
 
-PCs: i5-14600KF (5090, 5060 Ti), i5-12400F (5070 Ti, 3090 Ti), i7-8700 (GTX 1070). "Held to 8 GB" or "6 GB" is an RTX 5070 Ti with memory held
+PCs, all with dual-channel DDR4: i5-14600KF (5090, 5060 Ti; DDR4-3200), i5-12400F (5070 Ti, 3090 Ti), i7-8700 (7900 XTX, GTX 1070). "Held to 8 GB" or "6 GB" is an RTX 5070 Ti with memory held
 back; a real card of that size is slower, on every engine.
 
 ### RTX 5090, 128 GB RAM
@@ -141,6 +141,23 @@ Two runs. The model is larger than the RAM, so experts are read from the SSD.
 2026-12-28, a build shortly before the release: tandem.cpp 18–23 tok/s with drafts and 18 without, PolyStrata 22, Strata 6–9. Long prompts take tandem.cpp 12–17 s.
 
 2026-12-29, the v0.8.0 Windows zip itself, two runs: 18 tok/s with drafts and 17 without, long prompts 12–15 s. The earlier build, in turn on the same day: 19 and 16, so the two are level. The other engines were not run again.
+
+### Temperature 0.7
+
+Conversation / prose, tokens per second with drafts, from the same runs as the tables above (top-k 20, top-p 0.95 on every engine). Sampled answers
+differ in text and length between engines and runs, so these numbers vary more than the ones at temperature 0. "–" = not measured there.
+
+| Card + RAM | tandem.cpp | Basalt 0.10.0 | Strata 0.2.44 | PolyStrata poly.18 |
+|---|---|---|---|---|
+| RTX 5090 32 GB + 128 GB | **427 / 362** | 408 / 353 | – | – |
+| RTX 5070 Ti 16 GB + 64 GB | **248 / 214** | 231 / 197 | 238 / 203 | 164 / 164 |
+| RTX 5060 Ti 16 GB + 128 GB, PCIe 4.0 x4 | **150 / 126** | 131 / 114 | – | – |
+| RTX 3090 Ti 24 GB + 64 GB (one run) | **224 / 192** | – | 221 / 184 | 184 / 173 |
+| 8 GB (held back) + 64 GB | **154 / 144** | 143 / 138 | 110 / 105 | 136 / 125 |
+| 6 GB (held back) + 64 GB | **112 / 109** | 105 / 100 | 85 / 87 | 101 / 93 |
+| 8 GB (held back) + 16 GB (tandem.cpp, Strata: one run) | **103 / 98** | 97 / 85 | 25 / 26 | 73 / 69 |
+| RX 7900 XTX 24 GB + 64 GB | **142 / 118** | – | – | – |
+| GTX 1070 8 GB + 16 GB | **41 / 36** | – | – | – |
 
 ### Other models against v0.7.3
 

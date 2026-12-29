@@ -61,6 +61,22 @@ temperature 0. Bold = faster. B = Basalt 0.10.0, S = Strata 0.2.44, P = PolyStra
 
 \* An RTX 5070 Ti with memory held back. A real 8 or 6 GB card is slower, on every engine.
 
+All these PCs use dual-channel DDR4. Faster RAM (DDR5) should help most where the card cannot hold all the experts.
+
+The same at **temperature 0.7**, where drafting is harder:
+
+| Card + RAM | Conversation | Prose |
+|---|---|---|
+| RTX 5090 32 GB + 128 GB | **427** / 408 B | **362** / 353 B |
+| RTX 5070 Ti 16 GB + 64 GB | **248** / 238 S | **214** / 203 S |
+| RTX 5060 Ti 16 GB + 128 GB, PCIe 4.0 x4 | **150** / 131 B | **126** / 114 B |
+| RTX 3090 Ti 24 GB + 64 GB | **224** / 221 S | **192** / 184 S |
+| 8 GB* + 64 GB | **154** / 143 B | **144** / 138 B |
+| 6 GB* + 64 GB | **112** / 105 B | **109** / 100 B |
+| 8 GB* + 16 GB (larger than RAM) | **103** / 97 B | **98** / 85 B |
+| RX 7900 XTX 24 GB + 64 GB | 142 | 118 |
+| GTX 1070 8 GB + 16 GB (larger than RAM) | 41 | 36 |
+
 - **Which engines were measured:** all three on the 5070 Ti rows, including the held-back ones; only Basalt on the 5090 and 5060 Ti; Strata and PolyStrata on
   the 3090 Ti, because Basalt runs on RTX 50 cards only; none on the last two rows.
 - **Runs:** two per cell, one for our side of the 3090 Ti and 8 GB + 16 GB rows. The other engines' numbers in that last row are from the day before.
