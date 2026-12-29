@@ -18,7 +18,7 @@ jobs:
       - name: Install ROCm SDK (TheRock gfx120X) and Ninja
         run: |
           pip install ninja
-          pip install --index-url https://amd.com "rocm[libraries,devel]"
+          pip install --index-url https://rocm.nightlies.amd.com/v2/gfx120X-all/ "rocm[libraries,devel]"
 
       - name: Configure and Build
         shell: cmd
